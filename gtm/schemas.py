@@ -1,0 +1,241 @@
+"""Typed documents that flow between the Phase 1 agents.
+
+Every model here is used as a structured-output schema, so keep fields to
+plain types (str, int, bool, lists, nested models, Literal enums). Anything
+an agent cannot verify goes into `open_questions` instead of being invented.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# Business brain (client level, stable)
+# ---------------------------------------------------------------------------
+
+
+class Offer(BaseModel):
+    what_we_sell: str
+    pricing_model: str = Field(description="How the client charges, or 'unknown'.")
+    typical_deal_size: str = Field(description="Range or 'unknown'.")
+    delivery_model: str = Field(description="e.g. SaaS, done-for-you service, hybrid.")
+
+
+class Outcome(BaseModel):
+    outcome: str = Field(description="A result customers buy, in the buyer's words.")
+    evidence: str = Field(description="Metric or proof backing it, or 'none yet'.")
+
+
+class ProofPoint(BaseModel):
+    id: str = Field(description="Stable id like P1, P2. Copy cites these ids.")
+    type: Literal["case_study", "metric", "logo", "testimonial", "award", "other"]
+    statement: str = Field(description="The exact claim copy is allowed to make.")
+    customer: str = Field(description="Customer name, or 'anonymous' if not public.")
+    can_name_customer: bool
+    source: str = Field(description="Where this came from: intake answer, URL, transcript.")
+
+
+class Differentiator(BaseModel):
+    versus: str = Field(description="A named competitor or 'status quo'.")
+    difference: str
+
+
+class ObjectionAnswer(BaseModel):
+    objection: str
+    approved_answer: str
+    proof_ids: list[str]
+
+
+class SenderPersona(BaseModel):
+    name: str
+    title: str
+    notes: str = Field(description="Background that makes the sender credible.")
+
+
+class MeetingSetup(BaseModel):
+    meeting_type: str = Field(description="e.g. 20-min intro call, audit walkthrough.")
+    duration_minutes: int
+    booking_link: str = Field(description="Calendar link or 'unknown'.")
+
+
+class BusinessBrain(BaseModel):
+    company_name: str
+    website: str
+    one_liner: str = Field(description="What they do for whom, in one plain sentence.")
+    offer: Offer
+    outcomes: list[Outcome]
+    proof_points: list[ProofPoint]
+    differentiators: list[Differentiator]
+    competitors: list[str]
+    objections: list[ObjectionAnswer]
+    forbidden_claims: list[str] = Field(
+        description="Things copy must never say (legal, unverified, client preference)."
+    )
+    tone_of_voice: list[str]
+    sender_persona: SenderPersona
+    meeting: MeetingSetup
+    open_questions: list[str] = Field(
+        description="Gaps that need the client's answer. Never fill these by guessing."
+    )
+    sources: list[str]
+
+
+# ---------------------------------------------------------------------------
+# General ICP (client level, stable)
+# ---------------------------------------------------------------------------
+
+
+class Firmographics(BaseModel):
+    industries: list[str]
+    employee_ranges: list[str] = Field(description="e.g. '51-200'.")
+    geographies: list[str]
+    revenue_ranges: list[str]
+    business_models: list[str]
+    technologies: list[str] = Field(description="Tech-stack signals that indicate fit.")
+
+
+class Persona(BaseModel):
+    role: str = Field(description="e.g. Economic buyer, Champion, User.")
+    titles: list[str]
+    seniorities: list[str]
+    pains: list[str]
+    desired_outcomes: list[str]
+    likely_objections: list[str]
+
+
+class BuyingSignal(BaseModel):
+    name: str = Field(description="e.g. 'Hiring SDRs', 'Raised Series A'.")
+    why_it_matters: str
+    data_source: str = Field(description="Where we can detect it: Apollo job postings, news, etc.")
+
+
+class GeneralICP(BaseModel):
+    summary: str
+    firmographics: Firmographics
+    buying_committee: list[Persona]
+    positive_signals: list[BuyingSignal]
+    disqualifiers: list[str]
+    excluded_domains: list[str] = Field(description="Existing customers, partners, competitors.")
+    suggested_campaign_ideas: list[str] = Field(
+        description="Segment x persona x trigger combinations worth a campaign."
+    )
+    open_questions: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Campaign brief (written by a person) and campaign ICP (agent)
+# ---------------------------------------------------------------------------
+
+
+class CampaignBrief(BaseModel):
+    name: str
+    goal: str = Field(description="e.g. 'Book 15 qualified intro calls in 30 days'.")
+    offer_or_lead_magnet: str
+    cta_type: Literal["meeting", "interest_check", "resource", "referral"] = "interest_check"
+    segment_hint: str = ""
+    target_contacts_per_month: int = 1000
+    regions: list[str] = Field(default_factory=lambda: ["United States"])
+    success_metric: str = "Held meetings per 1,000 contacted"
+    data_credit_budget: str = ""
+    notes: str = ""
+
+
+class SearchFilters(BaseModel):
+    person_titles: list[str]
+    person_seniorities: list[str]
+    industries_or_keywords: list[str]
+    employee_ranges: list[str]
+    locations: list[str]
+    technologies: list[str]
+    job_posting_keywords: list[str] = Field(description="For hiring signals; empty if unused.")
+    exclude_keywords: list[str]
+
+
+class ScoringCriterion(BaseModel):
+    criterion: str
+    weight: int = Field(description="Points out of 100; weights sum to 100.")
+    how_to_check: str
+
+
+class CampaignICP(BaseModel):
+    campaign_name: str
+    segment_definition: str
+    persona_role: str
+    persona_titles: list[str]
+    trigger: BuyingSignal
+    angle_hypothesis: str = Field(description="Why this persona, with this trigger, cares now.")
+    pains_addressed: list[str]
+    proof_ids_to_use: list[str]
+    search_filters: SearchFilters
+    scoring: list[ScoringCriterion]
+    disqualifiers: list[str]
+    perfect_fit_description: str = Field(
+        description="What a perfect-fit lead looks like, so a person can hand-pick 20 examples."
+    )
+    risks: list[str]
+    open_questions: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Sequence (Copywriter) and critique (Copy Critic)
+# ---------------------------------------------------------------------------
+
+
+class Claim(BaseModel):
+    text: str = Field(description="The factual claim as it appears in the email.")
+    proof_id: str = Field(description="Business-brain proof id backing it.")
+
+
+class EmailStep(BaseModel):
+    step: int
+    day_offset: int = Field(description="Days after the previous step; 0 for step 1.")
+    purpose: str
+    subject: str = Field(description="Empty string means reply in the same thread.")
+    body: str = Field(description="Plain text. Use {{variable}} placeholders only.")
+    claims: list[Claim]
+
+
+class Variant(BaseModel):
+    variant_id: str = Field(description="A, B, ...")
+    angle: str
+    steps: list[EmailStep]
+
+
+class PersonalizationVariable(BaseModel):
+    name: str = Field(description="Placeholder name without braces, e.g. personal_line.")
+    description: str
+    example: str
+    fallback: str = Field(description="Text used when research finds nothing true to say.")
+
+
+class Sequence(BaseModel):
+    campaign_name: str
+    variants: list[Variant]
+    personalization_variables: list[PersonalizationVariable]
+    notes_for_reviewer: str
+
+
+class CritiqueIssue(BaseModel):
+    severity: Literal["block", "warn"]
+    rule: str
+    detail: str
+    fix: str
+
+
+class EmailCritique(BaseModel):
+    variant_id: str
+    step: int
+    relevance: int = Field(description="1-5: does it speak to this persona's real situation?")
+    specificity: int = Field(description="1-5: concrete, not generic?")
+    clarity: int = Field(description="1-5: one idea, easy to read on a phone?")
+    cta: int = Field(description="1-5: one low-friction ask?")
+    tone: int = Field(description="1-5: sounds like the sender persona, not marketing?")
+    issues: list[CritiqueIssue]
+    unsupported_claims: list[str]
+
+
+class Critique(BaseModel):
+    emails: list[EmailCritique]
+    summary: str

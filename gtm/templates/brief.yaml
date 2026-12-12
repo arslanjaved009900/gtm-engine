@@ -1,0 +1,11 @@
+# Campaign brief, written by the account lead. The ICP Strategist turns it into a campaign ICP.
+name: ""
+goal: ""                          # e.g. Book 15 qualified intro calls in 30 days
+offer_or_lead_magnet: ""          # What we offer: a call, an audit, a benchmark report...
+cta_type: interest_check          # meeting | interest_check | resource | referral
+segment_hint: ""                  # Optional: the slice you want, e.g. "Series A-B SaaS hiring SDRs"
+target_contacts_per_month: 1000
+regions: ["United States"]
+success_metric: "Held meetings per 1,000 contacted"
+data_credit_budget: ""            # e.g. 2,000 Apollo credits
+notes: ""

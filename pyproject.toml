@@ -1,0 +1,29 @@
+[project]
+name = "gtm-engine"
+version = "0.1.0"
+description = "Autonomous outbound GTM agents - Phase 1: context and copy co-pilot"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=2.20",
+    "pydantic>=2.8",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+gtm = "gtm.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["gtm*"]
+
+[tool.setuptools.package-data]
+gtm = ["skills/*.md", "templates/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

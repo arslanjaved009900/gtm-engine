@@ -1,0 +1,48 @@
+# Client intake form: 25 questions. Fill in what you know; leave blanks rather than guess.
+# The Intake Analyst turns this, plus anything in inputs/ (call transcripts, case studies,
+# sales decks as .md or .txt) and the website, into the business brain.
+
+company:
+  name: ""                      # 1. Legal / trading name
+  website: ""                   # 2. https://...
+  one_liner: ""                 # 3. What you do, for whom, in one sentence
+
+offer:
+  what_you_sell: ""             # 4. Product or service, in plain words
+  pricing_model: ""             # 5. e.g. per seat per month, retainer, project fee
+  typical_deal_size: ""         # 6. e.g. $15k-$40k ACV
+  sales_cycle: ""               # 7. e.g. 30-60 days, 2 calls
+  top_outcomes: []              # 8. The 3-5 results customers actually buy, ideally with numbers
+
+proof:
+  case_studies: []              # 9. Customer, situation, what you did, measurable result
+  nameable_customers: []        # 10. Customers we MAY name in cold email
+  unnameable_customers: []      # 11. Customers we must NOT name (describe them instead)
+  testimonials: []              # 12. Quotes we may use, with attribution
+
+ideal_customer:
+  best_customers_today: ""      # 13. Who are your 3 best customers and why?
+  industries: []                # 14.
+  company_sizes: []             # 15. Employees or revenue
+  geographies: []               # 16.
+  buyer_titles: []              # 17. Who signs; who champions; who uses
+  buying_triggers: []           # 18. What is usually happening when someone buys? (hiring, funding, new leader...)
+  bad_fit: []                   # 19. Who should we never target, and why?
+
+competition:
+  main_competitors: []          # 20. Including in-house / do-nothing alternatives
+  why_you_win: ""               # 21. Why customers pick you over them
+  common_objections: []         # 22. What prospects push back on, and how you answer
+
+guardrails:
+  forbidden_claims: []          # 23. Things we must never say (guarantees, regulated claims...)
+  tone_of_voice: ""             # 24. e.g. direct, friendly, no jargon
+
+sender:                         # 25. Who emails go out as, and what meeting we book
+  name: ""
+  title: ""
+  background: ""                # Credibility in one line
+  meeting_type: "20-minute intro call"
+  meeting_minutes: 20
+  booking_link: ""
+  existing_customer_domains: [] # Never email these
