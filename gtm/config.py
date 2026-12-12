@@ -71,6 +71,17 @@ class Settings:
     min_average_score: float = 4.0
     caps: Caps = field(default_factory=_caps)
     qualify_batch_size: int = 20
+    # Enrichment waterfall: tried in this order, each one only for the leads still without email.
+    enrichers: tuple[str, ...] = field(default_factory=lambda: tuple(
+        e.strip().lower() for e in _env("GTM_ENRICHERS", "apollo,treg").split(",") if e.strip()))
+    # Treg spending rule: average cost per 1,000 leads found stays under this (USD), and no
+    # single lookup may cost more than the per-lead ceiling, whatever has been banked.
+    treg_max_cost_per_1000: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_COST_PER_1000", "10")))
+    treg_max_per_lead: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_PER_LEAD", "0.25")))
+
+    @property
+    def treg_ledger(self) -> Path:
+        return self.data_dir / "treg_ledger.json"
 
 
 def secret(name: str, client: str | None = None) -> str:

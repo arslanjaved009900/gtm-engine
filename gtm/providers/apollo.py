@@ -96,6 +96,7 @@ class Apollo:
         for i in range(0, len(todo), BULK_MATCH_MAX):
             batch = todo[i:i + BULK_MATCH_MAX]
             if result.credits_spent + len(batch) > max_credits:   # worst case: every one matches
+                result.skipped.update(lead.key for lead in todo[i:])
                 break
             data = self.api.request("POST", ENDPOINTS["bulk_match"], json={
                 "details": [{"id": lead.source_id} for lead in batch],

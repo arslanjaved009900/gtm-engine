@@ -20,15 +20,35 @@ def _store(settings: Settings, client: str) -> ClientStore:
     return ClientStore(settings.data_dir, client)
 
 
-def _providers(client: str):
+def _treg_budget(settings: Settings):
+    from gtm.providers.treg import TregBudget
+    return TregBudget(settings.treg_ledger, settings.treg_max_cost_per_1000, settings.treg_max_per_lead)
+
+
+def _optional_secret(name: str, client: str) -> str | None:
+    from gtm.config import secret
+    try:
+        return secret(name, client)
+    except ValueError:
+        return None
+
+
+def _providers(client: str, settings: Settings):
     from gtm.config import secret
     from gtm.pipeline import Providers
     from gtm.providers.apollo import Apollo
     from gtm.providers.instantly import Instantly
     apollo = Apollo(secret("APOLLO_API_KEY", client))
     instantly = Instantly(secret("INSTANTLY_API_KEY", client))   # one Instantly workspace per client
-    # Waterfall order. Add more enrichers (e.g. a MoltSets adapter) after Apollo.
-    return Providers(source=apollo, enrichers=[apollo], verifier=instantly, sender=instantly)
+    available = {"apollo": apollo}
+    if token := _optional_secret("TREG_API_KEY", client):        # Treg is optional
+        from gtm.providers.treg import TregClient, TregEnricher
+        available["treg"] = TregEnricher(TregClient(token), _treg_budget(settings), account=client)
+    unknown = [name for name in settings.enrichers if name not in ("apollo", "treg")]
+    if unknown:
+        raise ValueError(f"GTM_ENRICHERS has unknown names: {', '.join(unknown)} (known: apollo, treg).")
+    enrichers = [available[name] for name in settings.enrichers if name in available]
+    return Providers(source=apollo, enrichers=enrichers, verifier=instantly, sender=instantly)
 
 
 def _pipeline(store: ClientStore, settings: Settings, *, llm: bool = True, providers: bool = False):
@@ -38,7 +58,7 @@ def _pipeline(store: ClientStore, settings: Settings, *, llm: bool = True, provi
     if llm:
         from gtm.llm import ClaudeLLM  # imported lazily so offline commands need no credentials
         model = ClaudeLLM(settings)
-    return Pipeline(store, model, settings, providers=_providers(store.client) if providers else None,
+    return Pipeline(store, model, settings, providers=_providers(store.client, settings) if providers else None,
                     events=default_event_log(settings.data_dir))
 
 
@@ -109,6 +129,12 @@ def cmd_build_list(args, settings: Settings) -> None:
           f"Credits spent this run: {r.credits_spent}; left in budget: {r.credits_left}.")
     for reason, n in sorted(r.rejected.items(), key=lambda x: -x[1]):
         print(f"  rejected {n:4}  {reason}")
+    if r.waiting:
+        print(f"{r.waiting} leads are waiting for an enrichment budget; the next build-list run retries them.")
+    for note in r.notes:
+        print(f"  note: {note}")
+    if "treg" in settings.enrichers and settings.treg_ledger.exists():
+        print(_treg_budget(settings).summary())
     if r.exhausted:
         print("The search has no more results; widen the campaign ICP filters for more leads.")
     print(f"Next: gtm qualify {args.client} {args.campaign}")
@@ -225,11 +251,42 @@ def cmd_doctor(args, settings: Settings) -> None:
         data = i.api.request("GET", instantly.ENDPOINTS["campaigns"], params={"limit": 1})
         return f"keys {sorted(data)[:8]}"
 
+    def treg_free_probe():
+        # Max cost of $0.000001 fits no provider, so a working token gets 402 route_max_cost:
+        # it proves the token and the path, and Treg charges nothing.
+        from gtm.providers import treg
+        c = treg.TregClient(secret("TREG_API_KEY", args.client), retries=0)
+        a = c.call(treg.EMAIL_FIND, {"first_name": "Test", "last_name": "Probe", "domain": "example.com"},
+                   max_cost_micro=1)
+        if a.status == 402 and treg._error(a) == "route_max_cost":
+            return f"token accepted, no charge. {_treg_budget(settings).summary()}"
+        if a.status in (401, 403):
+            raise ProviderError(f"token refused ({a.status})")
+        if a.status == 402:
+            raise ProviderError(f"payment required: {treg._error(a)} (top up the Treg balance)")
+        if a.status < 300:
+            return f"answered {a.status}, cost {a.cost_micro} micro-USD (expected a free refusal)"
+        raise ProviderError(f"{a.status}: {str(a.body)[:200]}")
+
     check(f"Apollo search {apollo.ENDPOINTS['search']}", apollo_search)
     check(f"Instantly accounts {instantly.ENDPOINTS['accounts']}", instantly_accounts)
     check(f"Instantly campaigns {instantly.ENDPOINTS['campaigns']}", instantly_campaigns)
+    if "treg" in settings.enrichers:
+        if _optional_secret("TREG_API_KEY", args.client):
+            check("Treg email finder (free probe)", treg_free_probe)
+        else:
+            print("SKIP  Treg: TREG_API_KEY not set, so the waterfall runs without it.")
     if not ok:
         sys.exit("Fix the failures above (keys, or a path in gtm/providers/*.py ENDPOINTS) before building lists.")
+
+
+def cmd_treg(args, settings: Settings) -> None:
+    """Treg spend against the cost-per-1,000 rule, overall and by client."""
+    budget = _treg_budget(settings)
+    print(budget.summary())
+    for client, c in sorted(budget.load()["by_client"].items()):
+        avg = c["spent_micro"] / c["leads"] / 1000 if c["leads"] else 0.0
+        print(f"  {client:20} {c['leads']:6} leads  ${c['spent_micro'] / 1e6:8.2f}  (${avg:.2f} per 1,000)")
 
 
 def cmd_approve(args, settings: Settings) -> None:
@@ -301,6 +358,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", help="Check vendor keys and API paths (read-only, no credits).")
     s.add_argument("client"); s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("treg", help="Treg spend and the average cost per 1,000 leads.")
+    s.set_defaults(func=cmd_treg)
 
     s = sub.add_parser("build-list", help="List Builder: search, suppress, enrich, verify.")
     s.add_argument("client"); s.add_argument("campaign")

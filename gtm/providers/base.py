@@ -25,7 +25,10 @@ class SearchPage:
 @dataclass
 class EnrichResult:
     emails: dict[str, str] = field(default_factory=dict)   # lead key -> email
-    credits_spent: int = 0
+    credits_spent: int = 0                                 # the brief's data credits (Apollo)
+    skipped: set[str] = field(default_factory=set)         # not looked up (budget, limits): retry later
+    verifications: dict[str, Verification] = field(default_factory=dict)  # checked by the provider
+    note: str = ""
 
 
 @dataclass

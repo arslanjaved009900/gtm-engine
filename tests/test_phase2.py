@@ -43,8 +43,9 @@ class FakeEnricher:
     def enrich(self, leads, max_credits):
         self.calls.append([lead.key for lead in leads])
         result = EnrichResult()
-        for lead in leads:
+        for i, lead in enumerate(leads):
             if result.credits_spent + self.cost > max_credits:
+                result.skipped.update(lead.key for lead in leads[i:])
                 break
             result.credits_spent += self.cost
             if lead.key in self.emails:

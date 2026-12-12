@@ -46,6 +46,7 @@ Credentials:
 - Claude: on your own machine, `ant auth login` (Claude Console sign-in), or set `ANTHROPIC_API_KEY`.
 - `APOLLO_API_KEY`: list search and enrichment.
 - `INSTANTLY_API_KEY`: verification and sending. Each client has its own Instantly workspace, so set `INSTANTLY_API_KEY_<CLIENT>` per client (for client `northwind`: `INSTANTLY_API_KEY_NORTHWIND`). The same per-client override works for Apollo.
+- Optional `TREG_API_KEY`: Treg (treg.to) finds the emails Apollo misses, under a cost rule (below). Leave it unset and the waterfall runs on Apollo alone.
 - Optional `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`: also write the event log to Supabase. Create the table first with `sql/001_gtm_events.sql`.
 
 Then, before the first list, check the keys and API paths. This only reads and spends no credits:
@@ -108,6 +109,38 @@ Every step is safe to re-run. `build-list` continues from the next search page a
 - **Hard caps in code** (`Caps` in `gtm/config.py`): 30 emails per inbox per day, inboxes need a warmup score of 85 or more, and no open or link tracking. After 50 sends, the Guardian halves the daily limit at a 2% bounce rate or 0.1% complaint rate, and pauses the campaign at 3% or 0.3%. A paused campaign's ceiling stays at 0 until a person runs `gtm guardian-reset ... --limit N --by <name>`. Caps can be tightened through the environment, never loosened past the absolute limits.
 - **Personalization can't invent facts.** The researcher must cite a URL for each fact, and business facts only. The personalizer may only use those notes. Code rejects values that are long, contain links, placeholders, exclamation marks, flattery or banned phrases, or have no source, and uses the copy's fallback line instead.
 - **Credits are capped.** Enrichment stops at `max_enrichment_credits`. Search is done first and suppression is applied before any paid lookup.
+
+## Treg and the cost rule
+
+Apollo stays the free people search and the first email finder. Leads it can't find an email for go to Treg's `treg.people.email.find`, which tries many data providers, cheapest first, and checks each address in the same call (`X-Treg-Route-Verify: strict`). A `valid` verdict counts as verified, so those leads skip the separate Instantly check.
+
+The rule: **the average Treg cost per 1,000 leads found stays under $10.** Before each lookup, the engine works out how much it may spend:
+
+```
+allowance = $10 / 1,000 x (leads found so far + 1) - total spent so far
+```
+
+It sends that as `X-Treg-Route-Max-Cost`, a ceiling Treg enforces on its side. A lookup no provider can do within the ceiling is refused with no charge, and the lead waits for the next run.
+
+- At the start, the allowance is 1 cent per lookup, so only the cheapest providers qualify.
+- Every lead found for less than 1 cent banks the difference. For example, after 1,000 leads at $5 in total, the next lookup may spend up to $5.01, so pricier providers become usable while the average stays under $10.
+- Lookups that find nothing still count against the average.
+- No single lookup may cost more than `GTM_TREG_MAX_PER_LEAD` (default $0.25), however much is banked.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `GTM_TREG_MAX_COST_PER_1000` | `10` | Average dollars per 1,000 leads found |
+| `GTM_TREG_MAX_PER_LEAD` | `0.25` | Most one lookup may cost |
+| `GTM_ENRICHERS` | `apollo,treg` | Waterfall order |
+| `TREG_API_KEY_<CLIENT>` | none | Per-client key, if clients pay separately |
+
+The ledger lives at `data/clients/treg_ledger.json` and is shared by all clients, because one Treg balance pays for all of them. It also keeps a per-client breakdown. To see spend against the rule:
+
+```bash
+gtm treg
+```
+
+`gtm doctor` checks the Treg key for free: it asks with a ceiling no provider can meet, and Treg refuses without charging.
 
 ## How quality is enforced
 

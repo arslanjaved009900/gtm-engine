@@ -71,7 +71,9 @@ class ListReport:
     verified: int = 0
     credits_spent: int = 0
     credits_left: int = 0
+    waiting: int = 0
     exhausted: bool = False
+    notes: list[str] = field(default_factory=list)
 
     def reject(self, reason: str) -> None:
         bucket = reason.split(" ")[0] if reason.startswith("suppressed") else reason
@@ -146,26 +148,35 @@ class ListBuilder:
         state = self.leads.state()
         spent = state.get("credits_spent", 0)
         todo = [lead for lead in all_leads if lead.status == "found" and not lead.email]
-        for enricher in self.enrichers:
+        skipped: set[str] = set()
+        for enricher in self.enrichers:              # waterfall: each one only sees the misses so far
             todo = [lead for lead in todo if not lead.email]
-            if not todo or spent >= budget:
+            if not todo:
                 break
-            result = enricher.enrich(todo, max_credits=budget - spent)
+            result = enricher.enrich(todo, max_credits=max(budget - spent, 0))
             spent += result.credits_spent
             report.credits_spent += result.credits_spent
+            skipped |= result.skipped
             for lead in todo:
                 if lead.key in result.emails:
                     lead.email, lead.email_source = result.emails[lead.key], enricher.name
-            self._emit("list.enriched", enricher=enricher.name, attempted=len(todo),
-                       found=len(result.emails), credits=result.credits_spent, credits_total=spent)
+                    lead.verification = result.verifications.get(lead.key, "")
+                    skipped.discard(lead.key)
+            if result.note:
+                report.notes.append(f"{enricher.name}: {result.note}")
+            self._emit("list.enriched", enricher=enricher.name, attempted=len(todo) - len(result.skipped),
+                       found=len(result.emails), skipped=len(result.skipped), credits=result.credits_spent,
+                       credits_total=spent, note=result.note)
         for lead in all_leads:
             if lead.status != "found":
                 continue
             if not lead.email:
-                if spent < budget:          # every enricher tried and found nothing
+                if lead.key in skipped:      # some enricher could not try it yet (budget): next run
+                    report.waiting += 1
+                else:                        # every enricher tried and found nothing
                     lead.move("no_email")
                     report.no_email += 1
-                continue                     # out of budget: stays "found" for the next run
+                continue
             email = lead.email.strip().lower()
             if email in self.known_emails:
                 lead.reject("duplicate email")
@@ -188,7 +199,8 @@ class ListBuilder:
         for lead in all_leads:
             if lead.status != "enriched":
                 continue
-            lead.verification = self.verifier.verify(lead.email)
+            if lead.verification not in ("verified", "catch_all"):   # not already checked upstream
+                lead.verification = self.verifier.verify(lead.email)
             counts[lead.verification] = counts.get(lead.verification, 0) + 1
             if lead.verification == "verified" or (lead.verification == "catch_all" and allow_catch_all):
                 lead.move("verified")
