@@ -1,15 +1,18 @@
-"""Phase 1 pipeline: each step reads approved upstream documents and saves a new draft.
+"""Pipeline: each step reads approved upstream documents and saves its output.
 
 Gates:
   G1  brain and general ICP must be approved before any campaign ICP;
-      the campaign ICP must be approved before copy is written.
-  G2  the sequence is saved as a draft; a person approves it before launch.
+      the campaign ICP must be approved before copy is written or a list is built.
+  G2  the sequence is saved as a draft; a person approves it before research and launch.
+
+Phase 2 adds list building, qualification, account research, launch and the
+Deliverability Guardian. Those steps need vendor adapters (`Providers`).
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from gtm.agents.copywriter import write_sequence
 from gtm.agents.critic import Verdict, critique_sequence, judge
@@ -17,6 +20,15 @@ from gtm.agents.icp import build_campaign_icp, build_general_icp
 from gtm.agents.intake import build_brain, research_website
 from gtm.config import Settings
 from gtm.llm import LLM
+from gtm.agents.qualifier import assess, score
+from gtm.agents.researcher import NOTHING_FOUND, apply_values, personalize, research_account
+from gtm.events import EventLog, JsonlEventLog
+from gtm.guardian import Decision, GuardianState, monitor, preflight
+from gtm.leads import Lead, LeadStore
+from gtm.listbuilder import ListBuilder, ListReport, Suppression
+from gtm.operator import (LaunchError, LaunchRecord, build_campaign, lead_payload, ready_leads,
+                          sender_first_name)
+from gtm.providers.base import Enricher, PeopleSource, Sender, Verifier
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, GeneralICP, Sequence
 from gtm.store import ClientStore
 
@@ -31,9 +43,46 @@ class CopyResult:
     verdict: Verdict
 
 
+@dataclass
+class Providers:
+    source: PeopleSource
+    enrichers: list[Enricher]
+    verifier: Verifier
+    sender: Sender
+
+
+@dataclass
+class QualifyReport:
+    assessed: int = 0
+    qualified: int = 0
+    rejected: int = 0
+
+
+@dataclass
+class ResearchReport:
+    accounts: int = 0
+    leads: int = 0
+    with_research: int = 0
+    fallbacks: int = 0
+    problems: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaunchResult:
+    campaign_id: str
+    created: bool
+    uploaded: int
+    activated: bool
+    decision: Decision
+    problems: list[str] = field(default_factory=list)
+
+
 class Pipeline:
-    def __init__(self, store: ClientStore, llm: LLM, settings: Settings):
+    def __init__(self, store: ClientStore, llm: LLM | None, settings: Settings,
+                 providers: Providers | None = None, events: EventLog | None = None):
         self.store, self.llm, self.settings = store, llm, settings
+        self.providers = providers
+        self.events = events or JsonlEventLog(settings.data_dir)
 
     def intake(self, research: bool = True) -> int:
         intake = self.store.read_intake()
@@ -79,3 +128,214 @@ class Pipeline:
         seq_v = self.store.save("sequence", seq, campaign=campaign)
         crit_v = self.store.save("critique", critique, campaign=campaign)
         return CopyResult(seq_v, crit_v, rounds, verdict)
+
+    # ======================================================================
+    # Phase 2: lists and launch
+    # ======================================================================
+    def _emit(self, type: str, campaign: str | None, actor: str, **data) -> None:
+        self.events.emit(type, client=self.store.client, campaign=campaign, actor=actor, data=data)
+
+    def _need_providers(self) -> Providers:
+        if self.providers is None:
+            raise ValueError("This step needs vendor adapters (Apollo, Instantly).")
+        return self.providers
+
+    def lead_store(self, campaign: str) -> LeadStore:
+        self.store.doc_dir("leads", campaign)          # validates the campaign slug
+        return LeadStore(self.store.dir / "campaigns" / campaign)
+
+    def _brief(self, campaign: str) -> CampaignBrief:
+        return CampaignBrief.model_validate(self.store.read_brief(campaign))
+
+    def _other_campaign_leads(self, campaign: str) -> list[Lead]:
+        root = self.store.dir / "campaigns"
+        if not root.exists():
+            return []
+        return [lead for d in sorted(root.iterdir()) if d.is_dir() and d.name != campaign
+                for lead in LeadStore(d).load()]
+
+    def build_list(self, campaign: str, limit: int) -> ListReport:
+        """List Builder: search, suppress, dedupe, enrich (waterfall), verify."""
+        self.store.require_approved("campaign_icp", campaign, gate="G1")
+        p = self._need_providers()
+        brief = self._brief(campaign)
+        icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        try:
+            excluded = self.store.load("general_icp", GeneralICP).excluded_domains
+        except FileNotFoundError:
+            excluded = []
+        brain_site = self.store.load("brain", BusinessBrain).website
+        suppression = Suppression.load(self.settings.data_dir / "suppression.txt",
+                                       self.store.dir / "suppression.txt",
+                                       extra_domains=[*excluded, brain_site])
+        others = self._other_campaign_leads(campaign)   # never email one person from two campaigns
+        builder = ListBuilder(
+            client=self.store.client, campaign=campaign, leads=self.lead_store(campaign), source=p.source,
+            enrichers=p.enrichers, verifier=p.verifier, events=self.events, suppression=suppression,
+            known_keys={lead.key for lead in others},
+            known_emails={lead.email for lead in others if lead.email},
+            max_per_company=min(brief.max_contacts_per_company, self.settings.caps.max_contacts_per_company))
+        return builder.run(icp.search_filters, brief, limit)
+
+    def qualify(self, campaign: str) -> QualifyReport:
+        """Qualifier: score verified leads against the campaign ICP; keep those above the bar."""
+        self.store.require_approved("campaign_icp", campaign, gate="G1")
+        icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        brief = self._brief(campaign)
+        ls = self.lead_store(campaign)
+        leads = ls.load()
+        todo = [lead for lead in leads if lead.status == "verified"]
+        report = QualifyReport()
+        size = self.settings.qualify_batch_size
+        for i in range(0, len(todo), size):
+            batch = todo[i:i + size]
+            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch)}
+            for lead in batch:
+                a = by_key.get(lead.key)
+                if a is None:
+                    continue                               # not assessed: stays verified, retried next run
+                report.assessed += 1
+                lead.fit_score = score(a, icp)
+                lead.fit_reasons = [a.reason, *a.criteria_met]
+                if a.disqualifier_hit.strip():
+                    lead.reject(f"disqualified: {a.disqualifier_hit.strip()}")
+                    report.rejected += 1
+                elif lead.fit_score < brief.min_fit_score:
+                    lead.reject(f"fit score {lead.fit_score} < {brief.min_fit_score}")
+                    report.rejected += 1
+                else:
+                    lead.move("qualified")
+                    report.qualified += 1
+            ls.save(leads)                                 # checkpoint per batch
+        self._emit("list.qualified", campaign, "qualifier", **report.__dict__)
+        return report
+
+    def research(self, campaign: str, max_accounts: int = 50) -> ResearchReport:
+        """Account Researcher + Personalizer: one true observation per lead, or the safe fallback."""
+        self.store.require_approved("sequence", campaign, gate="G2")
+        brain = self.store.load("brain", BusinessBrain)
+        icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        seq = self.store.load("sequence", Sequence, campaign=campaign)
+        ls = self.lead_store(campaign)
+        leads = ls.load()
+        by_domain: dict[str, list[Lead]] = {}
+        for lead in leads:
+            if lead.status == "qualified":
+                by_domain.setdefault(lead.company_domain, []).append(lead)
+        notes_dir = ls.dir / "research"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        report = ResearchReport()
+        for domain, group in list(by_domain.items())[:max_accounts]:
+            notes_path = notes_dir / f"{domain}.md"
+            if notes_path.exists():
+                notes = notes_path.read_text()
+            else:
+                notes = research_account(self.llm, self.settings, group[0], icp, brain)
+                notes_path.write_text(notes)
+            report.accounts += 1
+            result = personalize(self.llm, self.settings, group, notes, seq.personalization_variables, icp)
+            by_key = {r.lead_key: r for r in result.leads}
+            for lead in group:
+                problems = apply_values(lead, by_key.get(lead.key), seq.personalization_variables)
+                report.problems += problems
+                report.leads += 1
+                if lead.fallback_variables:
+                    report.fallbacks += 1
+                if lead.variable_sources:
+                    report.with_research += 1
+                lead.move("researched")
+            ls.save(leads)
+            self._emit("lead.researched", campaign, "account_researcher", domain=domain, leads=len(group),
+                       found=NOTHING_FOUND not in notes)
+        return report
+
+    def launch(self, campaign: str, activate: bool = False) -> LaunchResult:
+        """Campaign Operator: create (paused), upload leads, and activate only if asked and safe."""
+        self.store.require_approved("sequence", campaign, gate="G2")
+        p = self._need_providers()
+        brain = self.store.load("brain", BusinessBrain)
+        brief = self._brief(campaign)
+        seq = self.store.load("sequence", Sequence, campaign=campaign)
+        seq_version = self.store.status()[self.store.key("sequence", campaign)]["version"]
+        ls = self.lead_store(campaign)
+        leads = ls.load()
+        guard = GuardianState(ls.dir)
+
+        decision = preflight(caps=self.settings.caps, requested_limit=brief.daily_limit_per_inbox,
+                             ceiling=guard.ceiling(brief.daily_limit_per_inbox),
+                             sender_emails=brief.sender_emails, accounts=p.sender.list_accounts(),
+                             leads=leads)
+        guard.record(decision)
+        self._emit("guardian.preflight", campaign, "deliverability_guardian", action=decision.action,
+                   daily_limit=decision.daily_limit, reasons=decision.reasons)
+        if decision.action == "block":
+            raise LaunchError("Guardian blocked launch: " + "; ".join(decision.reasons))
+
+        ready, problems = ready_leads(leads, seq)
+        record = LaunchRecord(ls.dir)
+        rec = record.load()
+        created = False
+        if not rec.get("campaign_id"):
+            payload = build_campaign(name=f"{brain.company_name} | {brief.name} | seq v{seq_version}",
+                                     seq=seq, brief=brief, senders=decision.senders,
+                                     daily_limit=decision.daily_limit)
+            rec = {"campaign_id": p.sender.create_campaign(payload), "sequence_version": seq_version,
+                   "status": "paused", "daily_limit": decision.daily_limit}
+            record.save(rec)
+            created = True
+            self._emit("campaign.created", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
+                       sequence_version=seq_version, senders=decision.senders, daily_limit=decision.daily_limit)
+        elif rec.get("sequence_version") != seq_version:
+            raise LaunchError(f"Instantly campaign {rec['campaign_id']} runs sequence v{rec['sequence_version']} "
+                              f"but v{seq_version} is approved. Create a new campaign for the new copy.")
+
+        first = sender_first_name(brain)
+        uploaded = 0
+        if ready:
+            totals = p.sender.add_leads(rec["campaign_id"], [lead_payload(lead, first) for lead in ready])
+            for lead in ready:
+                lead.move("uploaded")
+            uploaded = len(ready)
+            ls.save(leads)
+            self._emit("leads.uploaded", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
+                       count=uploaded, response=totals)
+
+        activated = False
+        if activate:
+            if not any(lead.status == "uploaded" for lead in leads):
+                raise LaunchError("Nothing uploaded yet; refusing to activate an empty campaign.")
+            p.sender.activate(rec["campaign_id"])
+            activated = True
+            record.save({**rec, "status": "active"})
+            self._emit("campaign.activated", campaign, "campaign_operator", campaign_id=rec["campaign_id"])
+        return LaunchResult(rec["campaign_id"], created, uploaded, activated, decision, problems)
+
+    def guard(self, campaign: str, apply: bool = True) -> Decision:
+        """Deliverability Guardian, post-launch: throttle or pause on bounce/complaint caps."""
+        p = self._need_providers()
+        ls = self.lead_store(campaign)
+        rec = LaunchRecord(ls.dir).load()
+        if not rec.get("campaign_id"):
+            raise FileNotFoundError(f"{campaign} has not been launched.")
+        brief = self._brief(campaign)
+        state = GuardianState(ls.dir)
+        stats = p.sender.campaign_stats(rec["campaign_id"])
+        base = min(brief.daily_limit_per_inbox, self.settings.caps.max_daily_per_inbox)
+        decision = monitor(caps=self.settings.caps, stats=stats, current_limit=state.ceiling(base),
+                           base_limit=base)
+        state.record(decision)
+        self._emit("guardian.check", campaign, "deliverability_guardian", action=decision.action,
+                   daily_limit=decision.daily_limit, reasons=decision.reasons, sent=stats.sent,
+                   bounced=stats.bounced, complaints=stats.complaints)
+        if apply and decision.action == "throttle" and decision.daily_limit < rec.get("daily_limit", base):
+            p.sender.set_daily_limit(rec["campaign_id"], decision.daily_limit)
+            rec = {**rec, "daily_limit": decision.daily_limit}
+            LaunchRecord(ls.dir).save(rec)
+            self._emit("campaign.throttled", campaign, "deliverability_guardian", campaign_id=rec["campaign_id"],
+                       daily_limit=decision.daily_limit, reasons=decision.reasons)
+        if apply and decision.action == "pause" and rec.get("status") != "paused":
+            p.sender.pause(rec["campaign_id"])
+            LaunchRecord(ls.dir).save({**rec, "status": "paused", "paused_reason": decision.reasons})
+            self._emit("campaign.paused", campaign, "deliverability_guardian", campaign_id=rec["campaign_id"],
+                       reasons=decision.reasons)
+        return decision

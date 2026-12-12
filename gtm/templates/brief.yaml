@@ -9,3 +9,14 @@ regions: ["United States"]
 success_metric: "Held meetings per 1,000 contacted"
 data_credit_budget: ""            # e.g. 2,000 Apollo credits
 notes: ""
+
+# --- Phase 2: lists and launch ---------------------------------------------------
+max_enrichment_credits: 500       # hard cap on data credits for this campaign
+min_fit_score: 60                 # Qualifier score (0-100) needed to be emailed
+allow_catch_all: false            # catch-all addresses raise bounce risk
+max_contacts_per_company: 2
+sender_emails: []                 # Instantly inboxes, e.g. ["dana@getnorthwind.com"]
+sending_timezone: America/Detroit # Instantly's name for US Eastern
+sending_window: "09:00-17:00"
+sending_days: [1, 2, 3, 4, 5]     # 0 = Sunday
+daily_limit_per_inbox: 30         # requested; the Deliverability Guardian can only lower it

@@ -62,7 +62,8 @@ def test_research_resumes_after_pause_turn():
     assert {t["name"] for t in second["tools"]} == {"web_search", "web_fetch"}
 
 
-@pytest.mark.parametrize("schema_name", ["BusinessBrain", "GeneralICP", "CampaignICP", "Sequence", "Critique"])
+@pytest.mark.parametrize("schema_name", ["BusinessBrain", "GeneralICP", "CampaignICP", "Sequence", "Critique",
+                                         "Assessments", "Personalization"])
 def test_every_agent_schema_builds_a_strict_request(schema_name):
     import gtm.schemas as s
     llm, sent = make_llm([message([{"type": "text", "text": "{}"}])])

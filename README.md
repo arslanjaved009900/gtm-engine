@@ -1,20 +1,25 @@
-# gtm-engine: Phase 1, context and copy co-pilot
+# gtm-engine: outbound GTM agents (Phases 1-2)
 
-Phase 1 of the autonomous outbound system. Four agents take a client from an intake form to an approved, critic-checked cold email sequence. People approve at two gates. Lists, sending, replies and booking are Phases 2-4.
+Agents that take a client from an intake form to a live, deliverability-guarded cold email campaign. Phase 1 writes strategy and copy. Phase 2 builds and qualifies the list, personalizes each email, and launches it in Instantly. People approve at two gates. Replies and booking come in Phase 3.
 
 ```
 intake.yaml + inputs/ + website
         │
-        ▼
  Intake Analyst ──► business brain ──[G1 approve]
-        │
-        ▼
  ICP Strategist ──► general ICP ─────[G1 approve]
-        │
  brief.yaml ──► ICP Strategist ──► campaign ICP ──[G1 approve]
+        │                                   │
+ Copywriter ⇄ Copy Critic ──► sequence      │
+        │                  [G2 approve]     ▼
+        │                     List Builder: Apollo search ─► suppress/dedupe ─► enrich (waterfall, credit cap) ─► verify (Instantly)
+        │                                   │
+        │                     Qualifier: ICP fit score 0-100
+        ▼                                   │
+ Account Researcher + Personalizer: one sourced observation per lead, or the safe fallback
         │
-        ▼
- Copywriter ⇄ Copy Critic (up to 3 rounds) ──► sequence ──[G2 approve]
+ Deliverability Guardian preflight ──► Campaign Operator: Instantly campaign (paused) ──► --activate
+        │
+ Deliverability Guardian (hourly): throttle at 2% bounce / 0.1% complaints, pause at 3% / 0.3%
 ```
 
 | Agent | Instructions | Output |
@@ -23,6 +28,12 @@ intake.yaml + inputs/ + website
 | ICP Strategist | `gtm/skills/icp_strategist.md` | `GeneralICP`, `CampaignICP` |
 | Copywriter | `gtm/skills/copywriter.md` | `Sequence` (2 variants × 3-4 steps) |
 | Copy Critic | `gtm/skills/copy_critic.md` + `gtm/checks.py` | `Critique` and a pass/fail verdict |
+| List Builder | `gtm/listbuilder.py` (code, no model) | leads: found → enriched → verified |
+| Qualifier | `gtm/skills/qualifier.md` + `gtm/agents/qualifier.py` | fit score, qualified or rejected with a reason |
+| Account Researcher | `gtm/skills/account_researcher.md` | sourced notes per company (`research/<domain>.md`) |
+| Personalizer | `gtm/skills/personalizer.md` + checks in `gtm/agents/researcher.py` | values for the sequence's `{{variables}}` |
+| Campaign Operator | `gtm/operator.py` (code) | Instantly campaign + uploaded leads |
+| Deliverability Guardian | `gtm/guardian.py` (code) | ok / throttle / pause / block decisions |
 
 ## Setup
 
@@ -30,7 +41,20 @@ intake.yaml + inputs/ + website
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 
-Credentials: on your own machine, `ant auth login` (Claude Console sign-in), or set `ANTHROPIC_API_KEY`. The client picks up either automatically.
+Credentials:
+
+- Claude: on your own machine, `ant auth login` (Claude Console sign-in), or set `ANTHROPIC_API_KEY`.
+- `APOLLO_API_KEY`: list search and enrichment.
+- `INSTANTLY_API_KEY`: verification and sending. Each client has its own Instantly workspace, so set `INSTANTLY_API_KEY_<CLIENT>` per client (for client `northwind`: `INSTANTLY_API_KEY_NORTHWIND`). The same per-client override works for Apollo.
+- Optional `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`: also write the event log to Supabase. Create the table first with `sql/001_gtm_events.sql`.
+
+Then, before the first list, check the keys and API paths. This only reads and spends no credits:
+
+```bash
+gtm doctor northwind
+```
+
+The Apollo and Instantly request fields come from each vendor's API spec, but the REST paths couldn't be checked against the live docs when this was built. If `doctor` reports a 404, fix the path in `ENDPOINTS` at the top of `gtm/providers/apollo.py` or `gtm/providers/instantly.py`.
 
 ## Running a client through Phase 1
 
@@ -61,6 +85,30 @@ gtm status northwind
 
 Add `-v` before the command to log each model call and critic round.
 
+## Running Phase 2: list, research, launch
+
+Fill in the Phase 2 section of the campaign's `brief.yaml` first: `sender_emails` (warmed Instantly inboxes), `max_enrichment_credits`, `min_fit_score`, sending window and timezone.
+
+```bash
+gtm build-list northwind cfos-hiring-controllers --limit 200   # needs the campaign ICP approved (G1)
+gtm qualify northwind cfos-hiring-controllers
+gtm leads northwind cfos-hiring-controllers --out leads.csv     # optional spot check: who got in and why
+gtm research northwind cfos-hiring-controllers                  # needs the sequence approved (G2)
+gtm launch northwind cfos-hiring-controllers                    # creates the Instantly campaign, paused
+gtm launch northwind cfos-hiring-controllers --activate         # after a look in Instantly: start sending
+gtm guard northwind cfos-hiring-controllers                     # schedule hourly while the campaign runs
+```
+
+Every step is safe to re-run. `build-list` continues from the next search page and stops at the brief's credit cap. `launch` never creates a second campaign; it only uploads leads not yet uploaded. To ship new copy, approve a new sequence and launch it as a new campaign.
+
+**What protects the client's domains:**
+
+- **Only verified emails are sent.** Every address is checked with Instantly verification. Invalid, risky and unknown addresses are dropped. Catch-alls are dropped unless the brief allows them, and even then the launch is blocked if catch-alls are more than 10% of the list. Apollo emails Apollo itself only guesses are never used.
+- **Suppression and dedupe.** The client's existing customers, partners and competitors (`excluded_domains` in the general ICP), the client's own domain, `data/clients/suppression.txt` (all clients) and `data/clients/<client>/suppression.txt` (emails or domains, one per line) are never contacted. Each person is in at most one campaign per client. At most 2 contacts per company per campaign. Instantly also skips anyone already in the workspace or on its blocklist.
+- **Hard caps in code** (`Caps` in `gtm/config.py`): 30 emails per inbox per day, inboxes need a warmup score of 85 or more, and no open or link tracking. After 50 sends, the Guardian halves the daily limit at a 2% bounce rate or 0.1% complaint rate, and pauses the campaign at 3% or 0.3%. A paused campaign's ceiling stays at 0 until a person runs `gtm guardian-reset ... --limit N --by <name>`. Caps can be tightened through the environment, never loosened past the absolute limits.
+- **Personalization can't invent facts.** The researcher must cite a URL for each fact, and business facts only. The personalizer may only use those notes. Code rejects values that are long, contain links, placeholders, exclamation marks, flattery or banned phrases, or have no source, and uses the copy's fallback line instead.
+- **Credits are capped.** Enrichment stops at `max_enrichment_credits`. Search is done first and suppression is applied before any paid lookup.
+
 ## How quality is enforced
 
 - **Claims trace to proof.** The business brain gives every usable proof point an id (P1, P2...). Each email lists its factual claims with the proof id behind them. Unknown ids, unnameable customers and forbidden claims are blocked in code (`gtm/checks.py`), not just by the prompt.
@@ -70,14 +118,18 @@ Add `-v` before the command to log each model call and critic round.
 
 ## Model settings
 
-- Every agent uses `claude-opus-5-5` with adaptive thinking and `effort: high` (`gtm/config.py`; override the model with `GTM_MODEL`).
+- Every agent uses `claude-opus-5-5` with adaptive thinking (`gtm/config.py`; override the model with `GTM_MODEL`). Strategy and copy agents run at `effort: high`. The per-lead agents (qualifier, account researcher, personalizer) run at `medium` because they run hundreds of times per campaign. Raise them in `Settings.effort` if their output falls short in review.
 - Requests opt into server-side refusal fallbacks (`fallbacks: "default"`): if a safety classifier declines a request, the API retries it on a fallback model in the same call. Remove `fallbacks`/`betas` in `gtm/llm.py` to turn this off.
 - Website research uses Anthropic's server-side web search and web fetch tools; `gtm intake --no-research` skips it.
 - Agent instructions are sent as a cacheable system prompt.
 
 ## Storage
 
-Documents are versioned JSON under `data/clients/<client>/` (git-ignored: it holds client data). `status.json` records approvals. YuRocket stays the system of record: after approval, push the brain, ICPs and sequence to the client's YuRocket profile and Copy Studio (from Claude Code via the YuRocket connector). A direct sync is planned for Phase 2.
+Documents are versioned JSON under `data/clients/<client>/` (git-ignored: it holds client data). `status.json` records approvals. Each campaign folder also holds `leads.jsonl` (the working lead list), `list_state.json` (search page and credits spent), `research/`, `guardian.json` (the Guardian's decisions and ceiling) and `launch.json` (the Instantly campaign id).
+
+Every action that touches leads, credits or sending is appended to `data/clients/<client>/events.jsonl`, and to Supabase's `gtm_events` table when configured. A Supabase outage never stops a run.
+
+YuRocket stays the system of record for strategy and copy: after approval, push the brain, ICPs and sequence to the client's YuRocket profile and Copy Studio (from Claude Code via the YuRocket connector). Direct sync is not built yet.
 
 ## Tests
 
@@ -85,8 +137,12 @@ Documents are versioned JSON under `data/clients/<client>/` (git-ignored: it hol
 .venv/bin/pytest -q
 ```
 
-The tests run offline: a fake model drives the full pipeline with its gates and revision loop, and a mocked HTTP transport checks the exact request sent to the Claude API (model, thinking, effort, strict schemas, fallbacks, caching, `pause_turn` handling).
+The tests run offline: a fake model and fake vendors drive the full pipeline with its gates, revision loop, credit cap, suppression, verification, qualification, research fallbacks, launch and Guardian decisions. Mocked HTTP transports check the exact requests sent to the Claude API, Apollo, Instantly and Supabase.
 
 ## Phase 1 exit criterion
 
 Account leads approve 80% of generated strategy and copy with only light edits. Track it per client: count versions approved as generated vs. edited first.
+
+## Phase 2 exit criterion
+
+One pilot campaign live end to end, with a bounce rate under 2% and no human list work. Run `gtm guard` hourly and read the bounce rate from its output or from the `guardian.check` events.

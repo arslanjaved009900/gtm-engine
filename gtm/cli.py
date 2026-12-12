@@ -1,4 +1,4 @@
-"""`gtm` command line: runs the Phase 1 agents and the approval gates."""
+"""`gtm` command line: runs the agents, the approval gates and the launch steps."""
 
 from __future__ import annotations
 
@@ -20,10 +20,26 @@ def _store(settings: Settings, client: str) -> ClientStore:
     return ClientStore(settings.data_dir, client)
 
 
-def _pipeline(store: ClientStore, settings: Settings):
-    from gtm.llm import ClaudeLLM  # imported lazily so offline commands need no credentials
+def _providers(client: str):
+    from gtm.config import secret
+    from gtm.pipeline import Providers
+    from gtm.providers.apollo import Apollo
+    from gtm.providers.instantly import Instantly
+    apollo = Apollo(secret("APOLLO_API_KEY", client))
+    instantly = Instantly(secret("INSTANTLY_API_KEY", client))   # one Instantly workspace per client
+    # Waterfall order. Add more enrichers (e.g. a MoltSets adapter) after Apollo.
+    return Providers(source=apollo, enrichers=[apollo], verifier=instantly, sender=instantly)
+
+
+def _pipeline(store: ClientStore, settings: Settings, *, llm: bool = True, providers: bool = False):
+    from gtm.events import default_event_log
     from gtm.pipeline import Pipeline
-    return Pipeline(store, ClaudeLLM(settings), settings)
+    model = None
+    if llm:
+        from gtm.llm import ClaudeLLM  # imported lazily so offline commands need no credentials
+        model = ClaudeLLM(settings)
+    return Pipeline(store, model, settings, providers=_providers(store.client) if providers else None,
+                    events=default_event_log(settings.data_dir))
 
 
 def cmd_init(args, settings: Settings) -> None:
@@ -85,6 +101,137 @@ def cmd_write(args, settings: Settings) -> None:
           f"Then approve (gate G2): gtm approve {args.client} sequence --campaign {args.campaign} --by <name>")
 
 
+def cmd_build_list(args, settings: Settings) -> None:
+    store = _store(settings, args.client)
+    r = _pipeline(store, settings, llm=False, providers=True).build_list(args.campaign, args.limit)
+    print(f"Searched {r.searched}, added {r.added} new candidates, skipped {r.skipped_duplicates} duplicates.")
+    print(f"Enriched {r.enriched}, no email for {r.no_email}, verified {r.verified}. "
+          f"Credits spent this run: {r.credits_spent}; left in budget: {r.credits_left}.")
+    for reason, n in sorted(r.rejected.items(), key=lambda x: -x[1]):
+        print(f"  rejected {n:4}  {reason}")
+    if r.exhausted:
+        print("The search has no more results; widen the campaign ICP filters for more leads.")
+    print(f"Next: gtm qualify {args.client} {args.campaign}")
+
+
+def cmd_qualify(args, settings: Settings) -> None:
+    store = _store(settings, args.client)
+    r = _pipeline(store, settings).qualify(args.campaign)
+    print(f"Assessed {r.assessed}: {r.qualified} qualified, {r.rejected} rejected.\n"
+          f"Review: gtm leads {args.client} {args.campaign}\n"
+          f"Next (needs the sequence approved, gate G2): gtm research {args.client} {args.campaign}")
+
+
+def cmd_research(args, settings: Settings) -> None:
+    store = _store(settings, args.client)
+    r = _pipeline(store, settings).research(args.campaign, max_accounts=args.max_accounts)
+    print(f"Researched {r.accounts} accounts for {r.leads} leads: {r.with_research} with a sourced "
+          f"observation, {r.fallbacks} using a fallback.")
+    for problem in r.problems[:20]:
+        print(f"  replaced unsafe value: {problem}")
+    print(f"Review: gtm leads {args.client} {args.campaign} --out leads.csv\n"
+          f"Next: gtm launch {args.client} {args.campaign}")
+
+
+def cmd_launch(args, settings: Settings) -> None:
+    store = _store(settings, args.client)
+    r = _pipeline(store, settings, llm=False, providers=True).launch(args.campaign, activate=args.activate)
+    print(f"Instantly campaign {r.campaign_id} ({'created' if r.created else 'existing'}); "
+          f"uploaded {r.uploaded} leads; daily limit {r.decision.daily_limit}/inbox from "
+          f"{', '.join(r.decision.senders)}.")
+    for reason in r.decision.reasons:
+        print(f"  guardian: {reason}")
+    for problem in r.problems:
+        print(f"  not uploaded: {problem}")
+    if r.activated:
+        print("Campaign is ACTIVE. Schedule the guardian: gtm guard "
+              f"{args.client} {args.campaign} (hourly).")
+    else:
+        print(f"Campaign is paused. Review it in Instantly, then: gtm launch {args.client} {args.campaign} --activate")
+
+
+def cmd_guard(args, settings: Settings) -> None:
+    store = _store(settings, args.client)
+    d = _pipeline(store, settings, llm=False, providers=True).guard(args.campaign, apply=not args.dry_run)
+    print(f"Guardian: {d.action.upper()} (daily limit {d.daily_limit}/inbox)")
+    for reason in d.reasons:
+        print(f"  {reason}")
+
+
+def cmd_guardian_reset(args, settings: Settings) -> None:
+    from gtm.guardian import GuardianState
+    store = _store(settings, args.client)
+    if args.limit > settings.caps.max_daily_per_inbox:
+        sys.exit(f"--limit may not exceed the hard cap of {settings.caps.max_daily_per_inbox}.")
+    GuardianState(store.dir / "campaigns" / args.campaign).reset(args.limit, by=args.by)
+    print(f"Guardian ceiling for {args.campaign} reset to {args.limit}/inbox by {args.by}. "
+          "Instantly keeps its current limit until the next launch run.")
+
+
+def cmd_leads(args, settings: Settings) -> None:
+    import csv
+    from gtm.leads import LeadStore
+    store = _store(settings, args.client)
+    ls = LeadStore(store.dir / "campaigns" / args.campaign)
+    leads = ls.load()
+    if not leads:
+        sys.exit(f"No leads yet. Run: gtm build-list {args.client} {args.campaign}")
+    for status, n in sorted(ls.counts().items()):
+        print(f"{status:12} {n}")
+    print(f"credits spent: {ls.state().get('credits_spent', 0)}")
+    if args.out:
+        fields = ["status", "fit_score", "first_name", "last_name", "title", "company_name", "company_domain",
+                  "email", "verification", "reject_reason", "variables", "variable_sources", "fit_reasons"]
+        with open(args.out, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            for lead in leads:
+                row = lead.model_dump(include=set(fields))
+                row.update(variables=json.dumps(lead.variables), variable_sources=json.dumps(lead.variable_sources),
+                           fit_reasons=" | ".join(lead.fit_reasons))
+                w.writerow(row)
+        print(f"Wrote {args.out}")
+
+
+def cmd_doctor(args, settings: Settings) -> None:
+    """Read-only checks that the vendor keys and REST paths work. Spends no credits."""
+    from gtm.config import secret
+    from gtm.providers import apollo, instantly
+    from gtm.providers.base import ProviderError
+    ok = True
+
+    def check(label: str, fn) -> None:
+        nonlocal ok
+        try:
+            print(f"OK    {label}: {fn()}")
+        except (ProviderError, ValueError) as e:
+            ok = False
+            print(f"FAIL  {label}: {e}")
+
+    def apollo_search():
+        a = apollo.Apollo(secret("APOLLO_API_KEY", args.client))
+        data = a.api.request("POST", apollo.ENDPOINTS["search"],
+                             json={"person_titles": ["chief executive officer"], "page": 1, "per_page": 1})
+        return f"keys {sorted(data)[:8]}"
+
+    def instantly_accounts():
+        i = instantly.Instantly(secret("INSTANTLY_API_KEY", args.client))
+        accts = i.list_accounts()
+        return f"{len(accts)} inboxes; " + ", ".join(
+            f"{a.email} (warmup {a.warmup_score}, {'active' if a.active else 'inactive'})" for a in accts[:5])
+
+    def instantly_campaigns():
+        i = instantly.Instantly(secret("INSTANTLY_API_KEY", args.client))
+        data = i.api.request("GET", instantly.ENDPOINTS["campaigns"], params={"limit": 1})
+        return f"keys {sorted(data)[:8]}"
+
+    check(f"Apollo search {apollo.ENDPOINTS['search']}", apollo_search)
+    check(f"Instantly accounts {instantly.ENDPOINTS['accounts']}", instantly_accounts)
+    check(f"Instantly campaigns {instantly.ENDPOINTS['campaigns']}", instantly_campaigns)
+    if not ok:
+        sys.exit("Fix the failures above (keys, or a path in gtm/providers/*.py ENDPOINTS) before building lists.")
+
+
 def cmd_approve(args, settings: Settings) -> None:
     store = _store(settings, args.client)
     v = store.approve(args.doc, by=args.by, campaign=args.campaign)
@@ -127,7 +274,7 @@ def cmd_status(args, settings: Settings) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gtm", description="Outbound GTM agents, Phase 1.")
+    p = argparse.ArgumentParser(prog="gtm", description="Outbound GTM agents: strategy, copy, lists and launch.")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -151,6 +298,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("write", help="Copywriter + Copy Critic loop for one campaign.")
     s.add_argument("client"); s.add_argument("campaign"); s.set_defaults(func=cmd_write)
+
+    s = sub.add_parser("doctor", help="Check vendor keys and API paths (read-only, no credits).")
+    s.add_argument("client"); s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("build-list", help="List Builder: search, suppress, enrich, verify.")
+    s.add_argument("client"); s.add_argument("campaign")
+    s.add_argument("--limit", type=int, default=200, help="New candidates to add this run (default 200).")
+    s.set_defaults(func=cmd_build_list)
+
+    s = sub.add_parser("qualify", help="Qualifier: score verified leads against the campaign ICP.")
+    s.add_argument("client"); s.add_argument("campaign"); s.set_defaults(func=cmd_qualify)
+
+    s = sub.add_parser("research", help="Account Researcher + Personalizer (needs gate G2).")
+    s.add_argument("client"); s.add_argument("campaign")
+    s.add_argument("--max-accounts", type=int, default=50)
+    s.set_defaults(func=cmd_research)
+
+    s = sub.add_parser("leads", help="Lead counts by status; --out writes a CSV for review.")
+    s.add_argument("client"); s.add_argument("campaign"); s.add_argument("--out")
+    s.set_defaults(func=cmd_leads)
+
+    s = sub.add_parser("launch", help="Campaign Operator: create paused campaign, upload leads.")
+    s.add_argument("client"); s.add_argument("campaign")
+    s.add_argument("--activate", action="store_true", help="Start sending (after the Guardian preflight).")
+    s.set_defaults(func=cmd_launch)
+
+    s = sub.add_parser("guard", help="Deliverability Guardian: check rates; throttle or pause.")
+    s.add_argument("client"); s.add_argument("campaign")
+    s.add_argument("--dry-run", action="store_true", help="Decide and log, but do not change Instantly.")
+    s.set_defaults(func=cmd_guard)
+
+    s = sub.add_parser("guardian-reset", help="A person raises the Guardian's daily-limit ceiling.")
+    s.add_argument("client"); s.add_argument("campaign")
+    s.add_argument("--limit", type=int, required=True); s.add_argument("--by", required=True)
+    s.set_defaults(func=cmd_guardian_reset)
 
     s = sub.add_parser("approve", help="Approve the latest version of a document (gates G1/G2).")
     s.add_argument("client"); s.add_argument("doc", choices=DOCS)
@@ -178,11 +360,17 @@ def main(argv: list[str] | None = None) -> None:
         args.func(args, settings)
     except (GateError, FileNotFoundError, ValueError) as e:
         sys.exit(str(e))
-    except Exception as e:  # surface model/API failures cleanly
+    except Exception as e:  # surface model/API/vendor failures cleanly
         from gtm.llm import LLMError
+        from gtm.operator import LaunchError
+        from gtm.providers.base import ProviderError
         import anthropic
         if isinstance(e, (LLMError, anthropic.APIError)):
             sys.exit(f"Model call failed: {e}")
+        if isinstance(e, ProviderError):
+            sys.exit(f"Vendor API call failed: {e}")
+        if isinstance(e, LaunchError):
+            sys.exit(f"Launch stopped: {e}")
         raise
 
 

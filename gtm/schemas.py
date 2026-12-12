@@ -140,6 +140,16 @@ class CampaignBrief(BaseModel):
     success_metric: str = "Held meetings per 1,000 contacted"
     data_credit_budget: str = ""
     notes: str = ""
+    # Phase 2: list building and launch. Defaults are deliberately conservative.
+    max_enrichment_credits: int = Field(500, description="Hard cap on data credits for this campaign.")
+    min_fit_score: int = Field(60, description="Qualifier score (0-100) a lead needs to be emailed.")
+    allow_catch_all: bool = Field(False, description="Send to catch-all addresses (higher bounce risk).")
+    max_contacts_per_company: int = 2
+    sender_emails: list[str] = Field(default_factory=list, description="Instantly inboxes to send from.")
+    sending_timezone: str = "America/Detroit"   # Instantly's name for US Eastern
+    sending_window: str = "09:00-17:00"
+    sending_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5], description="0=Sunday.")
+    daily_limit_per_inbox: int = Field(30, description="Requested; the Guardian can only lower it.")
 
 
 class SearchFilters(BaseModel):
@@ -239,3 +249,36 @@ class EmailCritique(BaseModel):
 class Critique(BaseModel):
     emails: list[EmailCritique]
     summary: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Qualifier and Account Researcher outputs
+# ---------------------------------------------------------------------------
+
+
+class LeadAssessment(BaseModel):
+    lead_key: str
+    score: int = Field(description="0-100, the sum of the weights of the criteria this lead meets.")
+    criteria_met: list[str] = Field(description="Names of scoring criteria the data shows are met.")
+    disqualifier_hit: str = Field(description="The disqualifier that applies, or empty string.")
+    reason: str = Field(description="One sentence a person can check against the lead data.")
+
+
+class Assessments(BaseModel):
+    assessments: list[LeadAssessment]
+
+
+class VariableValue(BaseModel):
+    name: str = Field(description="Placeholder name without braces, e.g. personal_line.")
+    value: str = Field(description="Text for this lead, or the variable's fallback text exactly.")
+    source_url: str = Field(description="URL the fact came from; empty when the fallback is used.")
+    used_fallback: bool
+
+
+class LeadVariables(BaseModel):
+    lead_key: str
+    values: list[VariableValue]
+
+
+class Personalization(BaseModel):
+    leads: list[LeadVariables]
