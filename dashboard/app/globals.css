@@ -1,0 +1,40 @@
+:root {
+  --bg: #f6f7f9; --card: #fff; --text: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb;
+  --accent: #2f5bea; --ok: #1d7a46; --err: #b42318;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.top { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px;
+  background: var(--card); border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; color: var(--text); text-decoration: none; }
+nav a { margin-left: 20px; color: var(--muted); text-decoration: none; }
+nav a:hover { color: var(--accent); }
+main { max-width: 760px; margin: 0 auto; padding: 32px 20px 80px; }
+h1 { margin: 0 0 6px; font-size: 28px; }
+h2 { margin: 0 0 8px; font-size: 19px; }
+.lead { color: var(--muted); margin: 0 0 24px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  padding: 20px 22px; margin-bottom: 18px; }
+.card.muted { background: transparent; }
+.hint { color: var(--muted); font-size: 14px; }
+.muted-text { color: var(--muted); font-weight: normal; }
+.tag { font-size: 12px; font-weight: 600; color: var(--muted); border: 1px solid var(--line);
+  border-radius: 999px; padding: 1px 8px; vertical-align: middle; }
+.keyform { display: grid; gap: 12px; margin-top: 12px; }
+label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
+input, select { font: inherit; padding: 9px 11px; border: 1px solid #c9d0d8; border-radius: 7px;
+  background: #fff; }
+input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+button, .button { justify-self: start; display: inline-block; font: inherit; font-weight: 600;
+  padding: 9px 16px; border-radius: 7px; border: 0; background: var(--accent); color: #fff;
+  cursor: pointer; text-decoration: none; }
+button.link { background: none; color: var(--accent); padding: 0; font-weight: 500; }
+button.danger { color: var(--err); }
+.msg { padding: 9px 12px; border-radius: 7px; margin: 10px 0; }
+.msg.ok, .ok { color: var(--ok); } .msg.ok { background: #e8f5ee; }
+.msg.err { color: var(--err); background: #fdecea; }
+table { width: 100%; border-collapse: collapse; font-size: 15px; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; font-size: 13px; }
+code { background: #f0f2f5; padding: 1px 5px; border-radius: 4px; }
