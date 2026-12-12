@@ -11,7 +11,7 @@ export function configured() {
 }
 
 export async function rpc(fn, args = {}) {
-  const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+  const res = await fetch(`${process.env.SUPABASE_URL}/rest/v1/rpc/gtmengine_${fn.replace(/^gtm_/, "")}`, {
     method: "POST",
     headers: { apikey: process.env.SUPABASE_PUBLISHABLE_KEY, "Content-Type": "application/json" },
     body: JSON.stringify({ p_token: process.env.GTM_APP_TOKEN, ...args }),
