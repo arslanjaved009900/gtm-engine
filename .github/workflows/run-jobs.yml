@@ -1,0 +1,51 @@
+# Runs the steps queued on the GTM Engine page (app.yurocket.com/settings/gtm-engine/clients):
+# business profile, ideal customer, campaign target, emails. Results show up on the page.
+# The page starts this run itself when a GitHub token is saved there; otherwise press
+# "Run workflow" here. A check every 3 hours also picks up anything waiting (it stops after
+# a few seconds when the queue is empty, to save GitHub's free minutes).
+# Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+name: Run queued jobs
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */3 * * *"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: run-jobs
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+    steps:
+      - name: Anything waiting?
+        id: peek
+        run: |
+          token=$(curl -sf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gtm-engine-worker" | jq -r .value)
+          waiting=$(curl -sf -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+            -d '{"action":"pending"}' "$GTM_WORKER_URL" | jq -r .waiting)
+          echo "Jobs waiting: $waiting"
+          echo "waiting=$waiting" >> "$GITHUB_OUTPUT"
+      - if: steps.peek.outputs.waiting != '0'
+        uses: actions/checkout@v4
+      - if: steps.peek.outputs.waiting != '0'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - if: steps.peek.outputs.waiting != '0'
+        run: pip install -e .
+      - if: steps.peek.outputs.waiting != '0'
+        name: Load keys from the GTM Engine page
+        run: python -m gtm.worker_env
+      - if: steps.peek.outputs.waiting != '0'
+        name: Run queued jobs
+        run: python -m gtm.jobs

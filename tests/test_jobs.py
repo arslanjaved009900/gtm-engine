@@ -1,0 +1,87 @@
+import json
+
+import pytest
+
+from gtm import jobs
+from gtm.store import ClientStore
+
+
+class FakeGateway:
+    def __init__(self, files):
+        self.files = {f["path"]: f["content"] for f in files}
+        self.pushed, self.finished = [], []
+
+    def __call__(self, action, **body):
+        if action == "pull":
+            return {"files": [{"path": p, "content": c} for p, c in self.files.items()]}
+        if action == "push":
+            self.pushed.extend(body["files"])
+            for f in body["files"]:
+                self.files[f["path"]] = f["content"]
+            return {"ok": True}
+        if action == "finish":
+            self.finished.append(body)
+            return {"ok": True}
+        raise AssertionError(action)
+
+
+class FakePipeline:
+    def __init__(self, store, brain):
+        self.store, self.brain = store, brain
+
+    def intake(self):
+        return self.store.save("brain", self.brain)
+
+    def general_icp(self):
+        self.store.require_approved("brain", gate="G1")
+        raise AssertionError("not reached in tests")
+
+
+@pytest.fixture(autouse=True)
+def claude_key(monkeypatch):
+    monkeypatch.setattr(jobs, "_SHARED_CLAUDE_KEY", "sk-test-shared")
+
+
+def test_intake_job_pushes_brain_review_and_status(brain):
+    gw = FakeGateway([{"path": "intake.yaml", "content": json.dumps({"company": {"name": "Acme"}})}])
+    ok = jobs.process({"id": 1, "client": "acme", "command": "intake"}, gw,
+                      make_pipeline=lambda store, settings: FakePipeline(store, brain))
+    assert ok
+    paths = {f["path"] for f in gw.pushed}
+    assert {"brain/v1.json", "brain/v1.md", "status.json"} <= paths
+    assert "intake.yaml" not in paths                      # unchanged files are not re-sent
+    assert "Business brain" in gw.files["brain/v1.md"]
+    assert gw.finished == [{"job": 1, "ok": True, "log": "Business profile version 1 is ready to review."}]
+
+
+def test_gate_failure_is_reported_in_plain_words(brain):
+    gw = FakeGateway([{"path": "intake.yaml", "content": "{}"}])
+    ok = jobs.process({"id": 2, "client": "acme", "command": "general_icp"}, gw,
+                      make_pipeline=lambda store, settings: FakePipeline(store, brain))
+    assert not ok
+    assert gw.finished[0]["ok"] is False
+    assert gw.finished[0]["log"].startswith("Waiting for an approval first.")
+
+
+def test_campaign_step_needs_campaign(brain):
+    gw = FakeGateway([])
+    assert not jobs.process({"id": 3, "client": "acme", "command": "write"}, gw,
+                            make_pipeline=lambda s, st: FakePipeline(s, brain))
+    assert "needs a campaign" in gw.finished[0]["log"]
+
+
+def test_unsafe_paths_are_not_written(tmp_path):
+    written = jobs.write_files(tmp_path, "acme", [
+        {"path": "../evil.txt", "content": "x"}, {"path": "/abs", "content": "x"},
+        {"path": "a/./b", "content": "x"}, {"path": "ok/file.md", "content": "fine"}])
+    assert written == {"ok/file.md": "fine"}
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_page_approval_format_is_understood(tmp_path, brain):
+    store = ClientStore(tmp_path, "acme")
+    store.save("brain", brain)
+    status = json.loads((tmp_path / "acme" / "status.json").read_text())
+    status["brain"].update(approved=True, approved_by="me@example.com")   # what the page writes
+    (tmp_path / "acme" / "status.json").write_text(json.dumps(status))
+    assert store.is_approved("brain")
