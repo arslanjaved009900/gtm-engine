@@ -1,0 +1,35 @@
+# Tests every API key saved on the GTM Engine page (app.yurocket.com/settings/gtm-engine)
+# and shows the results there. Read-only: no credits are spent and nothing is sent.
+# Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+name: Check API keys
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/check-keys.yml", "gtm/worker_env.py"]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: check-keys
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      - name: Load keys from the GTM Engine page
+        run: python -m gtm.worker_env
+      - name: Test each key
+        run: gtm check-keys --report

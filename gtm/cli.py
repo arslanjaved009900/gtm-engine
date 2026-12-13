@@ -280,6 +280,74 @@ def cmd_doctor(args, settings: Settings) -> None:
         sys.exit("Fix the failures above (keys, or a path in gtm/providers/*.py ENDPOINTS) before building lists.")
 
 
+KEY_SERVICES = ("ANTHROPIC_API_KEY", "APOLLO_API_KEY", "INSTANTLY_API_KEY", "TREG_API_KEY")
+
+
+def _check_key(name: str, value: str) -> str:
+    """One cheap, read-only call that proves a key works. Spends no credits."""
+    from gtm.providers.base import ProviderError
+    if name.startswith("ANTHROPIC_API_KEY"):
+        import anthropic
+        try:
+            anthropic.Anthropic(api_key=value).models.list(limit=1)
+        except anthropic.AuthenticationError:
+            raise ProviderError("key refused by Anthropic")
+        except anthropic.APIError as e:
+            raise ProviderError(f"Anthropic error: {e}")
+        return "accepted by Anthropic"
+    if name.startswith("APOLLO_API_KEY"):
+        from gtm.providers import apollo
+        data = apollo.Apollo(value).api.request(
+            "POST", apollo.ENDPOINTS["search"], json={"person_titles": ["ceo"], "page": 1, "per_page": 1})
+        return "search works" if isinstance(data, dict) else "answered"
+    if name.startswith("INSTANTLY_API_KEY"):
+        from gtm.providers import instantly
+        accts = instantly.Instantly(value).list_accounts()
+        active = sum(a.active for a in accts)
+        return f"{len(accts)} sending inboxes ({active} active)"
+    if name.startswith("TREG_API_KEY"):
+        from gtm.providers import treg
+        a = treg.TregClient(value, retries=0).call(
+            treg.EMAIL_FIND, {"first_name": "Test", "last_name": "Probe", "domain": "example.com"}, max_cost_micro=1)
+        if a.status == 402 and treg._error(a) == "route_max_cost":
+            return "key accepted (free check, nothing charged)"
+        if a.status in (401, 403):
+            raise ProviderError("key refused by Treg")
+        if a.status == 402:
+            raise ProviderError(f"Treg balance problem: {treg._error(a)}")
+        if a.status < 300:
+            return "key accepted"
+        raise ProviderError(f"Treg answered {a.status}")
+    raise ProviderError("unknown service")
+
+
+def cmd_check_keys(args, settings: Settings) -> None:
+    """Test every API key in the environment (one free read call each)."""
+    import os
+    from gtm.providers.base import ProviderError
+    names = sorted(n for n in os.environ if n.startswith(KEY_SERVICES) and os.environ[n])
+    checks = []
+    for name in names:
+        try:
+            detail, ok = _check_key(name, os.environ[name]), True
+        except (ProviderError, ValueError) as e:
+            detail, ok = str(e)[:280], False
+        except Exception as e:  # network trouble etc.: report it, keep checking the rest
+            detail, ok = f"{type(e).__name__}: {str(e)[:250]}", False
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        print(f"{'OK  ' if ok else 'FAIL'}  {name}: {detail}")
+    missing = [s for s in KEY_SERVICES[:3] if not any(n.startswith(s) for n in names)]
+    for s in missing:
+        checks.append({"name": s, "ok": False, "detail": "not saved yet"})
+        print(f"MISSING  {s}")
+    if args.report:
+        from gtm.worker_env import call
+        call("report", checks=checks)
+        print("Results sent to the GTM Engine page.")
+    if not all(c["ok"] for c in checks):
+        sys.exit(1)
+
+
 def cmd_treg(args, settings: Settings) -> None:
     """Treg spend against the cost-per-1,000 rule, overall and by client."""
     budget = _treg_budget(settings)
@@ -358,6 +426,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", help="Check vendor keys and API paths (read-only, no credits).")
     s.add_argument("client"); s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("check-keys", help="Test every API key in the environment (free, read-only).")
+    s.add_argument("--report", action="store_true", help="Send results to the GTM Engine page.")
+    s.set_defaults(func=cmd_check_keys)
 
     s = sub.add_parser("treg", help="Treg spend and the average cost per 1,000 leads.")
     s.set_defaults(func=cmd_treg)
