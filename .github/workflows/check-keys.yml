@@ -1,6 +1,7 @@
 # Tests every API key saved on the GTM Engine page (app.yurocket.com/settings/gtm-engine)
 # and shows the results there. Read-only: no credits are spent and nothing is sent.
 # Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+# It also runs automatically when this file or gtm/worker_env.py changes.
 name: Check API keys
 
 on:
