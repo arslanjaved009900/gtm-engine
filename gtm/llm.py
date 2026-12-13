@@ -42,9 +42,29 @@ class LLM(Protocol):
     def research(self, *, system: str, prompt: str, effort: str) -> str: ...
 
 
+# US$ per million tokens for the default model (claude-opus-5-5), used to report spend on the
+# GTM Engine Overview page. Cache writes are 1.25x input; web searches are $10 per 1,000.
+PRICE_PER_MTOK = {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00}
+PRICE_PER_SEARCH = 0.01
+
+
+def usage_cost(usage) -> float:
+    """Approximate US$ cost of one response's usage."""
+    if usage is None:
+        return 0.0
+    tok = lambda name: getattr(usage, name, 0) or 0  # noqa: E731
+    cost = (tok("input_tokens") * PRICE_PER_MTOK["input"] + tok("output_tokens") * PRICE_PER_MTOK["output"]
+            + tok("cache_read_input_tokens") * PRICE_PER_MTOK["cache_read"]
+            + tok("cache_creation_input_tokens") * PRICE_PER_MTOK["cache_write"]) / 1_000_000
+    server = getattr(usage, "server_tool_use", None)
+    searches = getattr(server, "web_search_requests", 0) or 0 if server is not None else 0
+    return cost + searches * PRICE_PER_SEARCH
+
+
 class ClaudeLLM:
     def __init__(self, settings: Settings, client: anthropic.Anthropic | None = None):
         self.settings = settings
+        self.cost_usd = 0.0       # running total for this object, reported per job
         # Zero-arg client: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or an `ant auth login` profile.
         self.client = client or anthropic.Anthropic(timeout=settings.request_timeout_s)
 
@@ -64,6 +84,7 @@ class ClaudeLLM:
             fallbacks="default",
             messages=[{"role": "user", "content": prompt}],
         )
+        self.cost_usd += usage_cost(response.usage)
         self._check_stop(response)
         parsed = response.parsed_output
         if parsed is None:
@@ -86,6 +107,7 @@ class ClaudeLLM:
                 fallbacks="default",
                 messages=messages,
             )
+            self.cost_usd += usage_cost(response.usage)
             if response.stop_reason == "pause_turn":
                 # A long server-tool turn paused; send it back so the server continues.
                 messages = [*messages, {"role": "assistant", "content": response.content}]

@@ -92,13 +92,11 @@ def write_review(store: ClientStore, doc: str, campaign: str | None = None) -> N
     (store.doc_dir(doc, campaign) / f"v{v}.md").write_text(md)
 
 
-def run_step(job: dict, store: ClientStore, settings: Settings,
-             make_pipeline: Callable[[ClientStore, Settings], object]) -> str:
+def run_step(job: dict, store: ClientStore, pipe) -> str:
     """Run one job's step. Returns a short note for the page."""
     command, campaign = job["command"], job.get("campaign")
     if command in ("campaign_icp", "write") and not campaign:
         raise ValueError("This step needs a campaign.")
-    pipe = make_pipeline(store, settings)
     if command == "intake":
         v = pipe.intake()
         write_review(store, "brain")
@@ -153,18 +151,27 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         before = write_files(root, client, call("pull", client=client).get("files") or [])
         settings = dataclasses.replace(Settings(), data_dir=root)
         store = ClientStore(root, client)
-        ok, note = True, ""
+        ok, note, pipe = True, "", None
         try:
             # The Claude key may be saved for this client only (ANTHROPIC_API_KEY_<CLIENT>).
             os.environ["ANTHROPIC_API_KEY"] = _SHARED_CLAUDE_KEY
             os.environ["ANTHROPIC_API_KEY"] = secret("ANTHROPIC_API_KEY", client)
-            note = run_step(job, store, settings, make_pipeline)
+            pipe = make_pipeline(store, settings)
+            note = run_step(job, store, pipe)
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the page
             ok, note = False, explain(exc)
             log.error("Job %s failed:\n%s", job["id"], traceback.format_exc())
         files = changed_files(root, client, before)
         if files:
             call("push", client=client, files=files)
+        cost = float(getattr(getattr(pipe, "llm", None), "cost_usd", 0) or 0)
+        if cost > 0:
+            try:
+                call("spend", rows=[{"client": client, "campaign": job.get("campaign") or "", "job_id": job["id"],
+                                     "source": "claude", "usd": round(cost, 6), "detail": job["command"]}])
+            except SystemExit as exc:  # spend reporting must never fail the job
+                log.warning("Could not record spend: %s", exc)
+            note += f" Claude cost about ${cost:.2f}."
         call("finish", job=job["id"], ok=ok, log=note)
         log.info("Job %s (%s %s %s): %s", job["id"], client, job.get("campaign") or "", job["command"], note)
         return ok

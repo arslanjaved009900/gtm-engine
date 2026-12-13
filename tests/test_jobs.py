@@ -19,15 +19,23 @@ class FakeGateway:
             for f in body["files"]:
                 self.files[f["path"]] = f["content"]
             return {"ok": True}
+        if action == "spend":
+            self.spend = body["rows"]
+            return {"ok": True}
         if action == "finish":
             self.finished.append(body)
             return {"ok": True}
         raise AssertionError(action)
 
 
+class FakeLLM:
+    cost_usd = 0.42
+
+
 class FakePipeline:
     def __init__(self, store, brain):
         self.store, self.brain = store, brain
+        self.llm = FakeLLM()
 
     def intake(self):
         return self.store.save("brain", self.brain)
@@ -51,7 +59,10 @@ def test_intake_job_pushes_brain_review_and_status(brain):
     assert {"brain/v1.json", "brain/v1.md", "status.json"} <= paths
     assert "intake.yaml" not in paths                      # unchanged files are not re-sent
     assert "Business brain" in gw.files["brain/v1.md"]
-    assert gw.finished == [{"job": 1, "ok": True, "log": "Business profile version 1 is ready to review."}]
+    assert gw.finished == [{"job": 1, "ok": True,
+                            "log": "Business profile version 1 is ready to review. Claude cost about $0.42."}]
+    assert gw.spend == [{"client": "acme", "campaign": "", "job_id": 1, "source": "claude",
+                         "usd": 0.42, "detail": "intake"}]
 
 
 def test_gate_failure_is_reported_in_plain_words(brain):
@@ -85,3 +96,12 @@ def test_page_approval_format_is_understood(tmp_path, brain):
     status["brain"].update(approved=True, approved_by="me@example.com")   # what the page writes
     (tmp_path / "acme" / "status.json").write_text(json.dumps(status))
     assert store.is_approved("brain")
+
+
+def test_usage_cost_counts_tokens_cache_and_searches():
+    from types import SimpleNamespace as NS
+    from gtm.llm import usage_cost
+    u = NS(input_tokens=1_000_000, output_tokens=100_000, cache_read_input_tokens=1_000_000,
+           cache_creation_input_tokens=0, server_tool_use=NS(web_search_requests=3))
+    assert round(usage_cost(u), 4) == round(4 + 2 + 0.2 + 0.03, 4)
+    assert usage_cost(None) == 0.0
