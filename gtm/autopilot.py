@@ -68,7 +68,12 @@ class AutopilotSettings(BaseModel):
     max_minutes_per_run: float = 35.0
     guidance: str = Field("", description="Free text for the Campaign Strategist, e.g. focus or exclusions.")
     # Defaults written into every brief the strategist creates (Phase 2 fields).
-    sender_emails: list[str] = Field(default_factory=list)
+    sender_emails: list[str] = Field(default_factory=list, description="Empty: pick inboxes from Instantly.")
+    auto_pick_senders: bool = Field(True, description="With no sender_emails, use the healthy Instantly inboxes "
+                                                      "whose domain contains sender_match.")
+    sender_match: str = Field("", description="Domain text to match, e.g. 'yurocket'. Empty: the client's "
+                                              "website name.")
+    max_senders: int = 30
     daily_limit_per_inbox: int = 25
     max_enrichment_credits: int = 300
     min_fit_score: int = 60
@@ -499,8 +504,15 @@ class Autopilot:
             self._wait(cs, "an Instantly API key on the GTM Engine page to launch")
             return None
         if not self.pipe._brief(name).sender_emails:
-            self._wait(cs, "sending inboxes: add warmed Instantly inboxes to the autopilot settings")
-            return None
+            picked = self._pick_senders() if cfg.auto_pick_senders else []
+            if not picked:
+                self._wait(cs, "sending inboxes: no active, warmed Instantly inbox matches "
+                               f"'{self._sender_match()}'; add inboxes in the autopilot settings")
+                return None
+            path = self.store.dir / "campaigns" / name / "brief.yaml"
+            path.write_text(json.dumps({**self.store.read_brief(name), "sender_emails": picked}, indent=2))
+            self.report.actions.append(f"{name}: picked {len(picked)} healthy Instantly inboxes to send from")
+            self._emit("senders.picked", name, senders=picked)
         rec = LaunchRecord(self.store.dir / "campaigns" / name).load()
         if rec.get("paused_reason"):               # the Guardian paused it: only a person restarts it
             self._wait(cs, "a person to check this campaign: the Guardian paused it")
@@ -514,6 +526,25 @@ class Autopilot:
         if not live:
             self._wait(cs, "a person to start sending in Instantly (auto activate is off)")
         return None
+
+    def _sender_match(self) -> str:
+        if self.cfg.sender_match.strip():
+            return self.cfg.sender_match.strip().lower()
+        site = self.store.load("brain", BusinessBrain).website
+        return website_domain(site).split(".")[0]
+
+    def _pick_senders(self) -> list[str]:
+        """Active inboxes with a healthy warmup whose domain contains the match text. The client's
+        main website domain is never used for cold email."""
+        match, own = self._sender_match(), website_domain(self.store.load("brain", BusinessBrain).website)
+        if not match:
+            return []
+        min_score = self.pipe.settings.caps.min_warmup_score
+        good = [a for a in self._sender().list_accounts()
+                if a.active and (a.warmup_score or 0) >= min_score and "@" in a.email
+                and match in a.email.split("@")[1] and a.email.split("@")[1] != own]
+        good.sort(key=lambda a: (-(a.warmup_score or 0), a.email))
+        return [a.email for a in good[:self.cfg.max_senders]]
 
     # ------------------------------------------------------------------ approvals
     def _gate(self, name: str, cs: CampaignState, doc: str):
@@ -566,6 +597,11 @@ class Autopilot:
         self._check_budget()
         r = review(self.pipe.llm, settings, kind=doc, document=document, context=context)
         return ([] if r.approve else (r.blocking_reasons or ["the reviewer did not approve"])), r.notes, r.confidence
+
+
+def website_domain(url: str) -> str:
+    host = url.lower().split("://")[-1].split("/")[0].split(":")[0]
+    return host[4:] if host.startswith("www.") else host
 
 
 def code_checks_icp(icp: CampaignICP, brain: BusinessBrain) -> list[str]:

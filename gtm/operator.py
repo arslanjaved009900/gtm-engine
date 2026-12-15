@@ -16,7 +16,10 @@ from gtm.leads import Lead, now
 from gtm.schemas import BusinessBrain, CampaignBrief, Sequence
 
 # Our placeholders -> Instantly's built-in lead fields. Custom variables keep their names.
-BUILTIN_VARS = {"first_name": "firstName", "last_name": "lastName", "company_name": "companyName"}
+# sender_first_name becomes Instantly's own variable for the inbox that actually sends the email,
+# so the sign-off is right whichever of the campaign's inboxes Instantly picks.
+BUILTIN_VARS = {"first_name": "firstName", "last_name": "lastName", "company_name": "companyName",
+                "sender_first_name": "sendingAccountFirstName"}
 VAR_RE = re.compile(r"{{\s*([a-zA-Z0-9_]+)\s*}}")
 
 
@@ -50,8 +53,15 @@ def build_sequences(seq: Sequence) -> list[dict]:
     return [{"steps": steps}]
 
 
+def campaign_daily_limit(per_inbox: int, senders: list[str]) -> int:
+    """Instantly's campaign daily_limit is the total for the campaign, not per inbox. Each inbox's own
+    daily limit in Instantly still caps what that inbox sends."""
+    return per_inbox * max(1, len(senders))
+
+
 def build_campaign(*, name: str, seq: Sequence, brief: CampaignBrief, senders: list[str],
                    daily_limit: int) -> dict:
+    """daily_limit is per inbox (what the Guardian decides); the payload carries the campaign total."""
     start, end = brief.sending_window.split("-")
     return {
         "name": name,
@@ -63,7 +73,7 @@ def build_campaign(*, name: str, seq: Sequence, brief: CampaignBrief, senders: l
         }]},
         "sequences": build_sequences(seq),
         "email_list": senders,
-        "daily_limit": daily_limit,
+        "daily_limit": campaign_daily_limit(daily_limit, senders),
         "stop_on_reply": True,
         "stop_on_auto_reply": False,
         "open_tracking": False,      # tracking pixels and rewritten links hurt cold deliverability

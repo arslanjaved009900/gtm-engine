@@ -163,7 +163,7 @@ def _live(client, settings, campaign_icp):
     client.save("critique", make_critique(seq), campaign=SLUG)
     client.approve("sequence", by="lead", campaign=SLUG)
     lead = person(1, "acme.com")
-    lead.email, lead.status = "pat@acme.com", "uploaded"
+    lead.email, lead.status, lead.verification = "pat@acme.com", "uploaded", "verified"
     LeadStore(folder).save([lead])
     LaunchRecord(folder).save({"campaign_id": "cmp-1", "sequence_version": 1, "status": "active"})
 
@@ -219,3 +219,31 @@ def test_a_finished_campaign_frees_its_slot_for_a_new_plan(client, settings, cam
     ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
     assert ap.active() == []
     assert ap.state["campaigns"][SLUG]["retired"] is True
+
+
+def test_picks_healthy_matching_inboxes_when_none_are_set(client, settings, campaign_icp, brain):
+    from gtm.providers.base import SenderAccount
+    _live(client, settings, campaign_icp)
+    folder = client.dir / "campaigns" / SLUG
+    brief = json.loads(json.dumps(__import__("yaml").safe_load((folder / "brief.yaml").read_text())))
+    brief["sender_emails"] = []
+    (folder / "brief.yaml").write_text(json.dumps(brief))
+    lead = person(2, "initech.com")
+    lead.email, lead.status, lead.verification = "kim@initech.com", "researched", "verified"
+    lead.variables = {"personal_line": "Saw the new office."}
+    LeadStore(folder).save([*LeadStore(folder).load(), lead])
+    LaunchRecord(folder).save({})
+    sender = FakeSender(accounts=[
+        SenderAccount("a@getnorthwind.com", True, 99, 15), SenderAccount("b@northwindhq.com", True, 97, 15),
+        SenderAccount("c@northwindhq.com", True, 70, 15),       # warmup too low
+        SenderAccount("d@northwindhq.com", False, 100, 15),     # disconnected
+        SenderAccount("e@northwind.example", True, 100, 15),    # the main website domain
+        SenderAccount("f@otherclient.com", True, 100, 15)])     # another client's inbox
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({}), sender=sender), cfg(sender_emails=[]))
+    from gtm.autopilot import CampaignState
+    ap._launch(SLUG, CampaignState())
+    assert json.loads((folder / "brief.yaml").read_text())["sender_emails"] == ["a@getnorthwind.com",
+                                                                                 "b@northwindhq.com"]
+    assert sender.created[0]["email_list"] == ["a@getnorthwind.com", "b@northwindhq.com"]
+    assert sender.created[0]["daily_limit"] == 2 * 30                 # campaign total = inboxes x per inbox
+    assert sender.activated == ["cmp-1"]
