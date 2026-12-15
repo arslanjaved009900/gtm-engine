@@ -6,6 +6,7 @@ page is capped twice: `limit` rows per call and an X-Treg-Route-Max-Cost ceiling
 (GTM_TREG_SEARCH_MAX_COST, default $0.50). Emails still come from the enrichment waterfall
 (treg.people.email.find) and are verified before anyone is emailed.
 
+Each (location, job title) pair is its own search, since many providers return a single page.
 Treg pages with a cursor, not page numbers. The List Builder counts pages, so the cursor for each
 page is kept in a small file per client (keyed by the search filters) and survives between runs.
 Rows come from many providers with different field names; `row_to_lead` reads the common ones and
@@ -28,7 +29,7 @@ from gtm.schemas import SearchFilters
 log = logging.getLogger(__name__)
 
 PEOPLE_SEARCH = "treg.people.search"
-PER_PAGE = 25
+PER_PAGE = 50
 
 COUNTRY_CODES = {
     "united states": "US", "usa": "US", "us": "US", "united states of america": "US", "america": "US",
@@ -52,8 +53,14 @@ def _get(row: dict, *keys: str) -> str:
     return ""
 
 
-def search_body(f: SearchFilters, location: str) -> dict:
-    """One routed search per location: titles as the identity, the rest described in words."""
+def search_units(f: SearchFilters) -> list[tuple[str, str]]:
+    """(location, title) pairs. Many providers return one page with no cursor, so searching each
+    title in each location separately is what reaches more than a few dozen people."""
+    return [(loc, title) for loc in (f.locations or [""]) for title in (f.person_titles or [""])]
+
+
+def search_body(f: SearchFilters, location: str, title: str = "") -> dict:
+    """One routed search per location and title: the title as the identity, the rest in words."""
     words = []
     if f.person_seniorities:
         words.append(" or ".join(s.replace("_", " ") for s in f.person_seniorities[:4]))
@@ -64,10 +71,11 @@ def search_body(f: SearchFilters, location: str) -> dict:
     if f.job_posting_keywords:
         words.append("currently hiring " + " or ".join(f.job_posting_keywords[:3]))
     body: dict = {"limit": PER_PAGE}
-    if f.person_titles:
-        body["title"] = f.person_titles[:10]
+    titles = [title] if title else f.person_titles[:10]
+    if titles:
+        body["title"] = titles if len(titles) > 1 else titles[0]
     if words:
-        body["q"] = " ".join([" or ".join(f.person_titles[:3]) if f.person_titles else "decision makers", *words])
+        body["q"] = " ".join([" or ".join(titles[:3]) if titles else "decision makers", *words])
     if location:
         code = COUNTRY_CODES.get(location.strip().lower())
         if code:
@@ -80,29 +88,38 @@ def search_body(f: SearchFilters, location: str) -> dict:
 
 
 def row_to_lead(row: dict) -> Lead | None:
+    """One provider row -> a lead. A row needs a first name and either the company's domain or a
+    profile link: many people-search providers give the company by name only, and the Treg email
+    finder works from the profile link; the domain then comes from the email found."""
     company = row.get("company") if isinstance(row.get("company"), dict) else {}
+    company_name = row["company"].strip() if isinstance(row.get("company"), str) else ""
     domain = _clean_domain(_get(row, "company_domain", "domain", "company_website", "website", "organization_domain")
                            or _get(company, "domain", "website", "website_url"))
     first, last = _get(row, "first_name", "firstName"), _get(row, "last_name", "lastName")
     full = _get(row, "full_name", "name", "fullName")
     if full and not first:
         first, _, last = full.partition(" ")
-    linkedin = _get(row, "linkedin_url", "linkedin", "profile_url", "linkedinUrl")
-    if not (first and domain):
+    link = _get(row, "linkedin_url", "linkedin", "profile_url", "linkedinUrl", "url")
+    linkedin = link if "linkedin.com/" in link.lower() else ""
+    if not first or not (domain or linkedin):
         return None
     ident = _get(row, "id", "person_id") or linkedin or f"{first} {last}@{domain}"
     sid = hashlib.sha1(ident.lower().encode()).hexdigest()[:16]
+    location = row.get("location")
+    location = location if isinstance(location, str) else ", ".join(
+        str(v) for v in (location or {}).values() if isinstance(v, str)) if isinstance(location, dict) else ""
     info = {k: v for k, v in {
         "industry": _get(row, "industry", "company_industry") or _get(company, "industry"),
         "estimated_num_employees": str(row.get("company_size") or company.get("size")
                                        or company.get("employee_count") or ""),
-        "location": _get(row, "location", "country", "city"),
         "summary": _get(row, "summary", "headline")[:500],
+        "title_since": _get(row, "title_since"),
     }.items() if v}
     return Lead(key=f"treg:{sid}", source="treg", source_id=sid, first_name=first.title() if first.islower() else first,
                 last_name=last, title=_get(row, "title", "job_title", "headline")[:200],
-                company_name=_get(row, "company_name", "organization", "employer") or _get(company, "name") or domain,
-                company_domain=domain, linkedin_url=linkedin, location=info.get("location", ""), company_info=info)
+                company_name=_get(row, "company_name", "organization", "employer") or _get(company, "name")
+                or company_name or domain,
+                company_domain=domain, linkedin_url=linkedin, location=location[:200], company_info=info)
 
 
 class TregPeopleSource:
@@ -125,12 +142,12 @@ class TregPeopleSource:
         self.cursor_file.write_text(json.dumps(data, indent=2))
 
     def search(self, filters: SearchFilters, page: int) -> SearchPage:
-        locations = filters.locations or [""]
+        units = search_units(filters)
         store = self._load()
         st = store.setdefault(self._key(filters), {"location": 0, "cursor": None, "pages": 0})
-        if st["location"] >= len(locations):
+        if st["location"] >= len(units):
             return SearchPage(leads=[], total=0, page=page, has_more=False)
-        body = search_body(filters, locations[st["location"]])
+        body = search_body(filters, *units[st["location"]])
         if st["cursor"]:
             body["cursor"] = st["cursor"]
         answer = self.client.call(PEOPLE_SEARCH, body, max_cost_micro=self.max_cost_micro)
@@ -148,8 +165,8 @@ class TregPeopleSource:
         nxt = out.get("next_cursor") if isinstance(out, dict) else None
         if nxt and rows:
             st["cursor"] = nxt
-        else:                                     # this location is done: move to the next one
+        else:                                     # this location and title are done: next pair
             st["location"], st["cursor"] = st["location"] + 1, None
         st["pages"] += 1
         self._save(store)
-        return SearchPage(leads=leads, total=len(rows), page=page, has_more=st["location"] < len(locations))
+        return SearchPage(leads=leads, total=len(rows), page=page, has_more=st["location"] < len(units))

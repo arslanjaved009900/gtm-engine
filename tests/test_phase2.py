@@ -417,3 +417,16 @@ def test_clients_to_watch_parses_the_repository_variable():
     from gtm.guard_jobs import clients_to_watch
     assert clients_to_watch(" yurocket-b2b, Northwind,,yurocket-b2b ") == ["yurocket-b2b", "northwind"]
     assert clients_to_watch(None) == [] and clients_to_watch("") == []
+
+
+def test_profile_only_leads_take_their_domain_from_the_email(store, settings):
+    pat = Lead(key="treg:1", source="treg", source_id="1", first_name="Pat", last_name="Lee",
+               company_name="Acme", linkedin_url="https://linkedin.com/in/pat")
+    kim = Lead(key="treg:2", source="treg", source_id="2", first_name="Kim", last_name="Ng",
+               company_name="Initech", linkedin_url="https://linkedin.com/in/kim")
+    p = pipeline(store, settings, source=FakeSource([[pat, kim]]),
+                 enricher=FakeEnricher({"treg:1": "pat@acme.com", "treg:2": "kim@gmail.com"}))
+    p.build_list(C, limit=10)
+    leads = {lead.key: lead for lead in p.lead_store(C).load()}
+    assert leads["treg:1"].company_domain == "acme.com" and leads["treg:1"].status == "verified"
+    assert leads["treg:2"].reject_reason == "personal email address"

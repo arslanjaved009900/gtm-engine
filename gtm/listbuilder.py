@@ -25,6 +25,15 @@ MAX_PAGES_PER_RUN = 20
 EMAIL_RE = re.compile(r"^[^@\s]+@([^@\s]+\.[a-z]{2,})$", re.I)
 
 
+FREE_MAIL = {"gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com",
+             "me.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "yandex.com", "mail.com", "msn.com"}
+
+
+def company_key(lead: Lead) -> str:
+    """The company a lead belongs to, for the per-company cap: its domain, else its name."""
+    return lead.company_domain or lead.company_name.strip().lower()
+
+
 @dataclass
 class Suppression:
     emails: set[str] = field(default_factory=set)
@@ -104,8 +113,8 @@ class ListBuilder:
         keys = self.known_keys | {lead.key for lead in all_leads}
         per_company: dict[str, int] = {}
         for lead in all_leads:
-            if lead.status != "rejected" and lead.company_domain:
-                per_company[lead.company_domain] = per_company.get(lead.company_domain, 0) + 1
+            if lead.status != "rejected" and company_key(lead):
+                per_company[company_key(lead)] = per_company.get(company_key(lead), 0) + 1
         exclude = [k.lower() for k in filters.exclude_keywords if k.strip()]
 
         for _ in range(MAX_PAGES_PER_RUN):
@@ -126,15 +135,15 @@ class ListBuilder:
                 haystack = f"{lead.title} {lead.company_name}".lower()
                 if not reason and any(k in haystack for k in exclude):
                     reason = "excluded keyword"
-                if not reason and (not lead.first_name or not lead.company_domain):
+                if not reason and (not lead.first_name or not (lead.company_domain or lead.linkedin_url)):
                     reason = "missing name or company domain"
-                if not reason and per_company.get(lead.company_domain, 0) >= self.max_per_company:
+                if not reason and per_company.get(company_key(lead), 0) >= self.max_per_company:
                     reason = "company cap reached"
                 if reason:
                     lead.reject(reason)
                     report.reject(reason)
                 else:
-                    per_company[lead.company_domain] = per_company.get(lead.company_domain, 0) + 1
+                    per_company[company_key(lead)] = per_company.get(company_key(lead), 0) + 1
                     report.added += 1
                 all_leads.append(lead)
             page += 1
@@ -178,6 +187,13 @@ class ListBuilder:
                     report.no_email += 1
                 continue
             email = lead.email.strip().lower()
+            if not lead.company_domain:      # found from a profile link: the work email names the company
+                domain = email.split("@")[-1]
+                if domain in FREE_MAIL:
+                    lead.reject("personal email address")
+                    report.reject("personal email address")
+                    continue
+                lead.company_domain = domain
             if email in self.known_emails:
                 lead.reject("duplicate email")
                 report.reject("duplicate email")
