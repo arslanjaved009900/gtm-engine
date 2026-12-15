@@ -201,11 +201,11 @@ def _verified(store, settings, n=3):
 def test_qualifier_scores_from_icp_weights(store, settings):
     ls = _verified(store, settings, n=4)
     answer = Assessments(assessments=[
-        LeadAssessment(lead_key="apollo:1", score=100, criteria_met=["Multi-entity", "Hiring controller"],
+        LeadAssessment(lead_key="apollo:1", score=100, criteria_met=["Multi-entity", "Hiring controller"], criteria_unknown=[],
                        disqualifier_hit="", reason="3 entities, controller job open"),
-        LeadAssessment(lead_key="apollo:2", score=99, criteria_met=["hiring controller"],   # model inflates score
+        LeadAssessment(lead_key="apollo:2", score=99, criteria_met=["hiring controller"], criteria_unknown=[],   # model inflates score
                        disqualifier_hit="", reason="job open"),
-        LeadAssessment(lead_key="apollo:3", score=100, criteria_met=["Multi-entity", "Hiring controller"],
+        LeadAssessment(lead_key="apollo:3", score=100, criteria_met=["Multi-entity", "Hiring controller"], criteria_unknown=[],
                        disqualifier_hit="Single entity", reason="one entity"),
     ])                                                                 # apollo:4 not assessed
     p = pipeline(store, settings, llm=FakeLLM({"Assessments": [answer]}))

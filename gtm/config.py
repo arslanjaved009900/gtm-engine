@@ -85,6 +85,8 @@ class Settings:
 
     # People search: "apollo" (default when an Apollo key exists) or "treg" (routed people search).
     people_source: str = field(default_factory=lambda: _env("GTM_PEOPLE_SOURCE", "apollo").strip().lower())
+    # Company facts (size, industry, funding, open jobs) from Treg before scoring; "0" turns the job lookup off.
+    company_jobs: bool = field(default_factory=lambda: _env("GTM_COMPANY_JOBS", "1").strip() not in ("0", "false", "no"))
     treg_search_max_cost: float = field(default_factory=lambda: float(_env("GTM_TREG_SEARCH_MAX_COST", "0.5")))
     treg_ledger_file: Path | None = None   # default: <data_dir>/treg_ledger.json, shared by all clients
 

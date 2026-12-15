@@ -30,6 +30,19 @@ def assess(llm: LLM, settings: Settings, icp: CampaignICP, leads: list[Lead]) ->
 
 
 def score(assessment: LeadAssessment, icp: CampaignICP) -> int:
+    """Share of the checkable weight the lead meets, 0-100.
+
+    Criteria the data cannot speak to (no such field at all) are left out of the base, so a
+    lead is not failed for facts no source gives. At least half the total weight always stays
+    in the base, so a lead with almost no data can never score high on one criterion.
+    """
     weights = {c.criterion.strip().lower(): c.weight for c in icp.scoring}
-    met = {c.strip().lower() for c in assessment.criteria_met}
-    return min(100, sum(w for name, w in weights.items() if name in met))
+    total = sum(weights.values())
+    if total <= 0:
+        return 0
+    met_names = {c.strip().lower() for c in assessment.criteria_met}
+    unknown_names = {c.strip().lower() for c in assessment.criteria_unknown} - met_names
+    met = sum(w for name, w in weights.items() if name in met_names)
+    unknown = sum(w for name, w in weights.items() if name in unknown_names)
+    base = max(total - unknown, total / 2)
+    return min(100, round(100 * met / base))

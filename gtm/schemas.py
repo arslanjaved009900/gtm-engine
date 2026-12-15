@@ -260,6 +260,8 @@ class LeadAssessment(BaseModel):
     lead_key: str
     score: int = Field(description="0-100, the sum of the weights of the criteria this lead meets.")
     criteria_met: list[str] = Field(description="Names of scoring criteria the data shows are met.")
+    criteria_unknown: list[str] = Field(description=(
+        "Names of scoring criteria the data has no field for at all, so it cannot show them met or unmet."))
     disqualifier_hit: str = Field(description="The disqualifier that applies, or empty string.")
     reason: str = Field(description="One sentence a person can check against the lead data.")
 

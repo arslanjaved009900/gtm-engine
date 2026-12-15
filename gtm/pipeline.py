@@ -58,6 +58,7 @@ class Providers:
     enrichers: list[Enricher]
     verifier: Verifier
     sender: Sender
+    companies: object | None = None      # fills lead.company_info before scoring (TregCompanyData)
 
 
 @dataclass
@@ -186,8 +187,47 @@ class Pipeline:
             enrichers=p.enrichers, verifier=p.verifier, events=self.events, suppression=suppression,
             known_keys={lead.key for lead in others},
             known_emails={lead.email for lead in others if lead.email},
-            max_per_company=min(brief.max_contacts_per_company, self.settings.caps.max_contacts_per_company))
+            max_per_company=min(brief.max_contacts_per_company, self.settings.caps.max_contacts_per_company),
+            companies=getattr(p, "companies", None),
+            # Score first when a company-data source fills the facts; otherwise score after verification.
+            prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
+            if getattr(p, "companies", None) is not None else None)
         return builder.run(icp.search_filters, brief, limit)
+
+    def _judge(self, lead: Lead, a, icp: CampaignICP, brief: CampaignBrief, report: "QualifyReport") -> bool:
+        """Apply one assessment: score it, reject below the bar or on a disqualifier. True if it fits."""
+        report.assessed += 1
+        lead.fit_score = score(a, icp)
+        lead.fit_reasons = [a.reason, *a.criteria_met]
+        if a.disqualifier_hit.strip():
+            lead.reject(f"disqualified: {a.disqualifier_hit.strip()}")
+            report.rejected += 1
+            return False
+        if lead.fit_score < brief.min_fit_score:
+            lead.reject(f"fit score {lead.fit_score} < {brief.min_fit_score}")
+            report.rejected += 1
+            return False
+        return True
+
+    def _prequalify(self, campaign: str, icp: CampaignICP, brief: CampaignBrief, leads: list[Lead]) -> QualifyReport:
+        """Score leads on company facts BEFORE paying for their emails: only fits get looked up.
+        A lead that passes keeps its fit_score and skips the second scoring after verification."""
+        todo = [lead for lead in leads if lead.status == "found" and lead.fit_score is None]
+        report = QualifyReport()
+        size = self.settings.qualify_batch_size
+        activity.step("qualifier", "Scoring leads before looking up emails", campaign, total=len(todo), unit="leads")
+        for i in range(0, len(todo), size):
+            activity.progress(i)
+            batch = todo[i:i + size]
+            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch)}
+            for lead in batch:
+                a = by_key.get(lead.key)
+                if a is not None and self._judge(lead, a, icp, brief, report):
+                    report.qualified += 1
+        if todo:
+            activity.note(f"{campaign}: {report.qualified} of {report.assessed} leads fit before email lookup")
+        self._emit("list.prequalified", campaign, "qualifier", **report.__dict__)
+        return report
 
     def qualify(self, campaign: str) -> QualifyReport:
         """Qualifier: score verified leads against the campaign ICP; keep those above the bar."""
@@ -196,8 +236,19 @@ class Pipeline:
         brief = self._brief(campaign)
         ls = self.lead_store(campaign)
         leads = ls.load()
-        todo = [lead for lead in leads if lead.status == "verified"]
         report = QualifyReport()
+        for lead in leads:                         # already scored before their email was looked up
+            if lead.status == "verified" and lead.fit_score is not None:
+                lead.move("qualified")
+                report.assessed += 1
+                report.qualified += 1
+        if report.qualified:
+            ls.save(leads)
+        todo = [lead for lead in leads if lead.status == "verified"]
+        companies = getattr(self.providers, "companies", None) if self.providers else None
+        if todo and companies is not None:        # facts to score on (cached companies cost nothing)
+            companies.describe(todo)
+            ls.save(leads)
         size = self.settings.qualify_batch_size
         activity.step("qualifier", "Scoring leads against the target", campaign, total=len(todo), unit="leads")
         for i in range(0, len(todo), size):
@@ -208,16 +259,7 @@ class Pipeline:
                 a = by_key.get(lead.key)
                 if a is None:
                     continue                               # not assessed: stays verified, retried next run
-                report.assessed += 1
-                lead.fit_score = score(a, icp)
-                lead.fit_reasons = [a.reason, *a.criteria_met]
-                if a.disqualifier_hit.strip():
-                    lead.reject(f"disqualified: {a.disqualifier_hit.strip()}")
-                    report.rejected += 1
-                elif lead.fit_score < brief.min_fit_score:
-                    lead.reject(f"fit score {lead.fit_score} < {brief.min_fit_score}")
-                    report.rejected += 1
-                else:
+                if self._judge(lead, a, icp, brief, report):
                     lead.move("qualified")
                     report.qualified += 1
             ls.save(leads)                                 # checkpoint per batch

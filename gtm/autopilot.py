@@ -187,7 +187,8 @@ class Autopilot:
     def _set_deadline(self) -> None:
         """Email lookups are one call per lead and can be slow: stop them when the run's time is up."""
         left = self.cfg.max_minutes_per_run * 60 - (self.clock() - self.started)
-        for enricher in getattr(self.pipe.providers, "enrichers", None) or []:
+        providers = self.pipe.providers
+        for enricher in [*(getattr(providers, "enrichers", None) or []), getattr(providers, "companies", None)]:
             if hasattr(enricher, "stop_at"):
                 enricher.stop_at = time.monotonic() + max(left, 0)
 

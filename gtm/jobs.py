@@ -211,7 +211,8 @@ def _treg_spend(pipe) -> float:
     providers = getattr(pipe, "providers", None)
     if providers is None:
         return 0.0
-    parts = [getattr(providers, "source", None), *(getattr(providers, "enrichers", None) or [])]
+    parts = [getattr(providers, "source", None), getattr(providers, "companies", None),
+             *(getattr(providers, "enrichers", None) or [])]
     return sum(int(getattr(p, "spent_micro", 0) or 0) for p in parts) / 1_000_000
 
 
