@@ -1,0 +1,17 @@
+{
+  "enabled": false,
+  "auto_approve": true,
+  "auto_launch": true,
+  "auto_activate": true,
+  "reply_mode": "draft",
+  "max_active_campaigns": 2,
+  "leads_per_campaign": 300,
+  "list_batch": 100,
+  "sender_emails": [],
+  "daily_limit_per_inbox": 25,
+  "max_enrichment_credits": 300,
+  "min_fit_score": 60,
+  "max_usd_per_run": 8,
+  "max_minutes_per_run": 35,
+  "guidance": ""
+}

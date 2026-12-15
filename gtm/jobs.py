@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
 CLIENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 MAX_JOBS = 10
+RUN_MINUTES = 75    # an autopilot job takes up to 35 minutes; the workflow allows 120
 
 
 def safe_path(path: str) -> bool:
@@ -92,10 +93,13 @@ def write_review(store: ClientStore, doc: str, campaign: str | None = None) -> N
     (store.doc_dir(doc, campaign) / f"v{v}.md").write_text(md)
 
 
+CAMPAIGN_STEPS = {"campaign_icp", "write", "build_list", "qualify", "research", "launch", "activate", "guard"}
+
+
 def run_step(job: dict, store: ClientStore, pipe) -> str:
     """Run one job's step. Returns a short note for the page."""
     command, campaign = job["command"], job.get("campaign")
-    if command in ("campaign_icp", "write") and not campaign:
+    if command in CAMPAIGN_STEPS and not campaign:
         raise ValueError("This step needs a campaign.")
     if command == "intake":
         v = pipe.intake()
@@ -115,12 +119,58 @@ def run_step(job: dict, store: ClientStore, pipe) -> str:
         verdict = "passed the quality check" if r.verdict.passed else \
             "did not fully pass the quality check: " + "; ".join(r.verdict.reasons)
         return f"Emails version {r.sequence_version} written in {r.rounds} round(s) and {verdict}."
+    if command == "build_list":
+        _need_keys(pipe, "APOLLO_API_KEY", "INSTANTLY_API_KEY")
+        r = pipe.build_list(campaign, int(job.get("limit") or 100))
+        return (f"Found {r.added} new people, {r.verified} with verified emails. "
+                f"Data credits used {r.credits_spent}, {r.credits_left} left.")
+    if command == "qualify":
+        r = pipe.qualify(campaign)
+        return f"Scored {r.assessed} leads: {r.qualified} fit the campaign, {r.rejected} did not."
+    if command == "research":
+        r = pipe.research(campaign)
+        return (f"Researched {r.accounts} companies for {r.leads} leads: {r.with_research} with a sourced "
+                f"first line, {r.fallbacks} with the safe fallback.")
+    if command in ("launch", "activate"):
+        _need_keys(pipe, "INSTANTLY_API_KEY")
+        r = pipe.launch(campaign, activate=command == "activate")
+        return (f"Instantly campaign {'created' if r.created else 'updated'}: {r.uploaded} leads uploaded, "
+                f"{r.decision.daily_limit} emails per inbox per day. "
+                + ("Sending has started." if r.activated else "It is paused until activated."))
+    if command == "guard":
+        _need_keys(pipe, "INSTANTLY_API_KEY")
+        d = pipe.guard(campaign)
+        return f"Deliverability check: {d.action} (limit {d.daily_limit}/inbox). " + "; ".join(d.reasons)
+    if command in ("autopilot", "plan"):
+        from gtm.autopilot import Autopilot, load_settings
+        cfg = load_settings(store)
+        if command == "plan":
+            cfg = cfg.model_copy(update={"enabled": True})
+            ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []))
+            ap.plan()
+            ap._save()
+            return ap.report.note()
+        ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []))
+        report = ap.run()
+        for name in ap.campaigns():                    # readable vN.md for the page
+            for doc in ("campaign_icp", "sequence"):
+                if store.versions(doc, name):
+                    write_review(store, doc, name)
+        return "Autopilot: " + report.note()
     raise ValueError(f"Unknown step {command!r}.")
+
+
+def _need_keys(pipe, *names: str) -> None:
+    missing = [n for n in names if n in (getattr(pipe, "missing_keys", None) or [])]
+    if missing:
+        raise ValueError("Add " + " and ".join(missing) + " on the GTM Engine page first.")
 
 
 def explain(exc: BaseException) -> str:
     if isinstance(exc, GateError):
         return "Waiting for an approval first. " + str(exc).split(" Review it")[0]
+    if type(exc).__name__ == "LaunchError":
+        return "Launch stopped: " + str(exc)
     if isinstance(exc, FileNotFoundError):
         return "Something this step needs is missing: " + str(exc)
     name = type(exc).__name__
@@ -135,7 +185,12 @@ def _default_pipeline(store: ClientStore, settings: Settings):
     from gtm.events import JsonlEventLog
     from gtm.llm import ClaudeLLM
     from gtm.pipeline import Pipeline
-    return Pipeline(store, ClaudeLLM(settings), settings, events=JsonlEventLog(settings.data_dir))
+    from gtm.providers.factory import build_providers
+    built = build_providers(store.client, settings)
+    pipe = Pipeline(store, ClaudeLLM(settings), settings, providers=built.providers,
+                    events=JsonlEventLog(settings.data_dir))
+    pipe.missing_keys = built.missing
+    return pipe
 
 
 _SHARED_CLAUDE_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -149,7 +204,8 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         before = write_files(root, client, call("pull", client=client).get("files") or [])
-        settings = dataclasses.replace(Settings(), data_dir=root)
+        # The Treg ledger lives in the client's folder so the cost rule carries over between runs.
+        settings = dataclasses.replace(Settings(), data_dir=root, treg_ledger_file=root / client / "treg_ledger.json")
         store = ClientStore(root, client)
         ok, note, pipe = True, "", None
         try:
@@ -180,7 +236,12 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
 def main() -> None:
     from gtm.worker_env import call
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    import time
+    started = time.monotonic()
     for _ in range(MAX_JOBS):
+        if time.monotonic() - started > RUN_MINUTES * 60:   # leave room before the workflow's limit
+            log.info("Time is up for this run; the next run picks up what is left.")
+            return
         job = call("next_job").get("job")
         if not job:
             log.info("No more queued jobs.")

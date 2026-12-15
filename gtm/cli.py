@@ -34,21 +34,8 @@ def _optional_secret(name: str, client: str) -> str | None:
 
 
 def _providers(client: str, settings: Settings):
-    from gtm.config import secret
-    from gtm.pipeline import Providers
-    from gtm.providers.apollo import Apollo
-    from gtm.providers.instantly import Instantly
-    apollo = Apollo(secret("APOLLO_API_KEY", client))
-    instantly = Instantly(secret("INSTANTLY_API_KEY", client))   # one Instantly workspace per client
-    available = {"apollo": apollo}
-    if token := _optional_secret("TREG_API_KEY", client):        # Treg is optional
-        from gtm.providers.treg import TregClient, TregEnricher
-        available["treg"] = TregEnricher(TregClient(token), _treg_budget(settings), account=client)
-    unknown = [name for name in settings.enrichers if name not in ("apollo", "treg")]
-    if unknown:
-        raise ValueError(f"GTM_ENRICHERS has unknown names: {', '.join(unknown)} (known: apollo, treg).")
-    enrichers = [available[name] for name in settings.enrichers if name in available]
-    return Providers(source=apollo, enrichers=enrichers, verifier=instantly, sender=instantly)
+    from gtm.providers.factory import build_providers
+    return build_providers(client, settings, strict=True).providers
 
 
 def _pipeline(store: ClientStore, settings: Settings, *, llm: bool = True, providers: bool = False):
@@ -357,6 +344,34 @@ def cmd_treg(args, settings: Settings) -> None:
         print(f"  {client:20} {c['leads']:6} leads  ${c['spent_micro'] / 1e6:8.2f}  (${avg:.2f} per 1,000)")
 
 
+def _autopilot(args, settings: Settings):
+    from gtm.autopilot import Autopilot, load_settings
+    from gtm.events import default_event_log
+    from gtm.llm import ClaudeLLM
+    from gtm.pipeline import Pipeline
+    from gtm.providers.factory import build_providers
+    store = _store(settings, args.client)
+    built = build_providers(store.client, settings)
+    pipe = Pipeline(store, ClaudeLLM(settings), settings, providers=built.providers,
+                    events=default_event_log(settings.data_dir))
+    return Autopilot(pipe, load_settings(store), built.missing)
+
+
+def cmd_plan(args, settings: Settings) -> None:
+    ap = _autopilot(args, settings)
+    ap.cfg = ap.cfg.model_copy(update={"enabled": True, "max_active_campaigns": len(ap.active()) + args.count})
+    ap.plan()
+    ap._save()
+    print(ap.report.note())
+
+
+def cmd_autopilot(args, settings: Settings) -> None:
+    ap = _autopilot(args, settings)
+    if args.once:
+        ap.cfg = ap.cfg.model_copy(update={"enabled": True})
+    print(ap.run().note())
+
+
 def cmd_approve(args, settings: Settings) -> None:
     store = _store(settings, args.client)
     v = store.approve(args.doc, by=args.by, campaign=args.campaign)
@@ -466,6 +481,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, required=True); s.add_argument("--by", required=True)
     s.set_defaults(func=cmd_guardian_reset)
 
+    s = sub.add_parser("plan", help="Campaign Strategist: plan new campaigns and write their briefs.")
+    s.add_argument("client")
+    s.add_argument("--count", type=int, default=2)
+    s.set_defaults(func=cmd_plan)
+    s = sub.add_parser("autopilot", help="Run the client's autopilot once (plan, review, build, launch, replies).")
+    s.add_argument("client")
+    s.add_argument("--once", action="store_true", help="Run even if autopilot.json has enabled: false.")
+    s.set_defaults(func=cmd_autopilot)
     s = sub.add_parser("approve", help="Approve the latest version of a document (gates G1/G2).")
     s.add_argument("client"); s.add_argument("doc", choices=DOCS)
     s.add_argument("--campaign"); s.add_argument("--by", required=True)

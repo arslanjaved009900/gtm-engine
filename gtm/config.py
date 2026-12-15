@@ -65,6 +65,10 @@ class Settings:
             "qualifier": "medium",
             "account_research": "medium",
             "personalizer": "medium",
+            "strategist": "high",
+            "reviewer": "high",
+            "replies": "high",
+            "analyst": "high",
         }
     )
     max_revision_rounds: int = 2
@@ -79,9 +83,11 @@ class Settings:
     treg_max_cost_per_1000: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_COST_PER_1000", "10")))
     treg_max_per_lead: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_PER_LEAD", "0.25")))
 
+    treg_ledger_file: Path | None = None   # default: <data_dir>/treg_ledger.json, shared by all clients
+
     @property
     def treg_ledger(self) -> Path:
-        return self.data_dir / "treg_ledger.json"
+        return self.treg_ledger_file or self.data_dir / "treg_ledger.json"
 
 
 def secret(name: str, client: str | None = None) -> str:

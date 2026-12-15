@@ -9,6 +9,7 @@ sandbox: run `gtm doctor <client>` once with a real key before the pilot. It onl
 from __future__ import annotations
 
 import time
+from html import escape
 from typing import Callable
 
 from gtm.leads import Verification
@@ -26,7 +27,14 @@ ENDPOINTS = {
     "pause": "/campaigns/{id}/pause",
     "add_leads": "/leads/add",
     "analytics": "/campaigns/analytics",
+    "step_analytics": "/campaigns/analytics/steps",
+    "emails": "/emails",
+    "reply": "/emails/reply",
+    "interest": "/leads/update-interest-status",
+    "blocklist": "/block-lists-entries",
 }
+# Instantly's lead interest values (lt_interest_status).
+INTEREST = {"interested": 1, "out_of_office": 0, "not_interested": -1, "wrong_person": -2}
 LEADS_PER_REQUEST = 100
 PENDING_POLLS = 5
 
@@ -125,3 +133,50 @@ class Instantly:
             unsubscribed=_int(row, "unsubscribed_count"),
             replies=_int(row, "reply_count", "replies_count"),
             raw=row)
+
+    # ----- Phase 3: replies and per-step results ------------------------------
+    def step_stats(self, campaign_id: str) -> list[dict]:
+        """Sent and replies per step and variant (variant 0 = A)."""
+        data = self.api.request("GET", ENDPOINTS["step_analytics"], params={"campaign_id": campaign_id})
+        rows = data if isinstance(data, list) else data.get("items") or []
+        return [{"step": r.get("step"), "variant": r.get("variant"), "sent": _int(r, "sent"),
+                 "replies": _int(r, "unique_replies", "replies")} for r in rows]
+
+    def list_replies(self, campaign_id: str, limit: int = 100) -> list[dict]:
+        """Received emails (replies) for one campaign, newest first."""
+        out, cursor = [], None
+        while len(out) < limit:
+            params = {"campaign_id": campaign_id, "email_type": "received", "limit": min(100, limit - len(out)),
+                      **({"starting_after": cursor} if cursor else {})}
+            data = self.api.request("GET", ENDPOINTS["emails"], params=params)
+            for e in data.get("items") or []:
+                body = e.get("body") or {}
+                out.append({
+                    "id": e.get("id") or "", "thread_id": e.get("thread_id") or "",
+                    "from": (e.get("from_address_email") or e.get("lead") or "").lower(),
+                    "lead_email": (e.get("lead") or e.get("from_address_email") or "").lower(),
+                    "eaccount": e.get("eaccount") or "", "subject": e.get("subject") or "",
+                    "text": (body.get("text") or e.get("content_preview") or "")[:4000],
+                    "sent_at": e.get("timestamp_email") or e.get("timestamp_created") or "",
+                })
+            cursor = data.get("next_starting_after")
+            if not cursor:
+                break
+        return out
+
+    def send_reply(self, *, reply_to_id: str, eaccount: str, subject: str, text: str) -> None:
+        html = "".join(f"<p>{escape(line)}</p>" if line else "<br>" for line in text.split("\n"))
+        self.api.request("POST", ENDPOINTS["reply"], json={
+            "reply_to_uuid": reply_to_id, "eaccount": eaccount,
+            "subject": subject if subject.lower().startswith("re:") else f"Re: {subject}".strip(),
+            "body": {"text": text, "html": html}})
+
+    def set_interest(self, campaign_id: str, lead_email: str, category: str) -> None:
+        if category not in INTEREST:
+            return
+        self.api.request("POST", ENDPOINTS["interest"], json={
+            "campaign_id": campaign_id, "lead_email": lead_email, "interest_value": INTEREST[category]})
+
+    def block(self, value: str) -> None:
+        """Add an email or domain to the workspace blocklist: never contacted again."""
+        self.api.request("POST", ENDPOINTS["blocklist"], json={"bl_value": value})
