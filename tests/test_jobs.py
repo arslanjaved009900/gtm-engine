@@ -121,3 +121,17 @@ def test_autopilot_job_reports_when_it_is_off(brain):
     ok = jobs.process({"id": 3, "client": "acme", "command": "autopilot"}, gw,
                       make_pipeline=lambda store, settings: FakePipeline(store, brain))
     assert ok and "autopilot is off" in gw.finished[0]["log"]
+
+
+def test_checkpoint_pushes_only_new_changes(tmp_path):
+    pushed = []
+    (tmp_path / "acme").mkdir()
+    (tmp_path / "acme" / "a.json").write_text("1")
+    cp = jobs.Checkpoint(tmp_path, "acme", {"a.json": "1"}, lambda action, **kw: pushed.append(kw["files"]) or {},
+                         every=0)
+    assert cp.flush() == 0 and pushed == []
+    (tmp_path / "acme" / "b.jsonl").write_text("x")
+    assert cp.flush() == 1 and pushed[-1] == [{"path": "b.jsonl", "content": "x"}]
+    assert cp.flush() == 0                                   # already sent
+    (tmp_path / "acme" / "b.jsonl").write_text("xy")
+    assert cp.flush() == 1 and pushed[-1][0]["content"] == "xy"

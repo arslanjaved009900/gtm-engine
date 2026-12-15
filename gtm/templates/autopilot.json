@@ -6,7 +6,7 @@
   "reply_mode": "draft",
   "max_active_campaigns": 2,
   "leads_per_campaign": 300,
-  "list_batch": 100,
+  "list_batch": 40,
   "sender_emails": [],
   "daily_limit_per_inbox": 25,
   "max_enrichment_credits": 300,

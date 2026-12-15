@@ -159,6 +159,7 @@ class TregEnricher:
 
     def __init__(self, client: TregClient, budget: TregBudget, account: str):
         self.spent_micro = 0          # this run's Treg cost, reported as spend
+        self.stop_at: float | None = None   # time.monotonic() deadline: leads left wait for the next run
         self.client, self.budget, self.account = client, budget, account
 
     def enrich(self, leads: list[Lead], max_credits: int) -> EnrichResult:
@@ -168,6 +169,8 @@ class TregEnricher:
             body = find_body(lead)
             if body is None:
                 continue                                    # nothing to look up with: a true miss
+            if not stopped and self.stop_at is not None and time.monotonic() >= self.stop_at:
+                stopped = "time limit for this run"
             allowance = self.budget.allowance_micro()
             if stopped or allowance < MIN_CALL_MICRO:
                 stopped = stopped or "average-cost rule"
