@@ -105,3 +105,19 @@ def test_usage_cost_counts_tokens_cache_and_searches():
            cache_creation_input_tokens=0, server_tool_use=NS(web_search_requests=3))
     assert round(usage_cost(u), 4) == round(4 + 2 + 0.2 + 0.03, 4)
     assert usage_cost(None) == 0.0
+
+
+def test_list_step_without_apollo_key_explains_what_to_add(brain):
+    pipe = FakePipeline(None, brain)
+    pipe.missing_keys = ["APOLLO_API_KEY"]
+    with pytest.raises(ValueError, match="Add APOLLO_API_KEY"):
+        jobs.run_step({"command": "build_list", "campaign": "c1"}, None, pipe)
+    with pytest.raises(ValueError, match="needs a campaign"):
+        jobs.run_step({"command": "qualify"}, None, pipe)
+
+
+def test_autopilot_job_reports_when_it_is_off(brain):
+    gw = FakeGateway([{"path": "autopilot.json", "content": json.dumps({"enabled": False})}])
+    ok = jobs.process({"id": 3, "client": "acme", "command": "autopilot"}, gw,
+                      make_pipeline=lambda store, settings: FakePipeline(store, brain))
+    assert ok and "autopilot is off" in gw.finished[0]["log"]

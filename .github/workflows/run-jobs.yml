@@ -1,5 +1,6 @@
 # Runs the steps queued on the GTM Engine page (app.yurocket.com/settings/gtm-engine/clients):
-# business profile, ideal customer, campaign target, emails. Results show up on the page.
+# business profile, ideal customer, campaign target, emails, lists, launch and the hourly autopilot.
+# Results show up on the page.
 # The page starts this run itself when a GitHub token is saved there; otherwise press
 # "Run workflow" here. A check every 3 hours also picks up anything waiting (it stops after
 # a few seconds when the queue is empty, to save GitHub's free minutes).
@@ -22,7 +23,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
     steps:

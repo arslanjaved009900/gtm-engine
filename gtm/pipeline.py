@@ -35,6 +35,14 @@ from gtm.store import ClientStore
 log = logging.getLogger(__name__)
 
 
+def with_feedback(brief: CampaignBrief, feedback: str) -> CampaignBrief:
+    """Pass a reviewer's reasons to the next version through the brief's notes (not saved)."""
+    if not feedback.strip():
+        return brief
+    return brief.model_copy(update={"notes": f"{brief.notes}\n\nFix these problems from the last review: "
+                                             f"{feedback.strip()}".strip()})
+
+
 @dataclass
 class CopyResult:
     sequence_version: int
@@ -100,20 +108,20 @@ class Pipeline:
         icp = build_general_icp(self.llm, self.settings, brain, self.store.read_intake())
         return self.store.save("general_icp", icp)
 
-    def campaign_icp(self, campaign: str) -> int:
+    def campaign_icp(self, campaign: str, feedback: str = "") -> int:
         self.store.require_approved("brain", gate="G1")
         self.store.require_approved("general_icp", gate="G1")
-        brief = CampaignBrief.model_validate(self.store.read_brief(campaign))
+        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
         icp = build_campaign_icp(self.llm, self.settings, self.store.load("brain", BusinessBrain),
                                  self.store.load("general_icp", GeneralICP), brief)
         return self.store.save("campaign_icp", icp, campaign=campaign)
 
-    def write_copy(self, campaign: str) -> CopyResult:
+    def write_copy(self, campaign: str, feedback: str = "") -> CopyResult:
         self.store.require_approved("brain", gate="G1")
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         brain = self.store.load("brain", BusinessBrain)
         cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
-        brief = CampaignBrief.model_validate(self.store.read_brief(campaign))
+        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
 
         seq: Sequence | None = None
         critique = None

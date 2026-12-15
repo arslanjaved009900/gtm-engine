@@ -282,3 +282,68 @@ class LeadVariables(BaseModel):
 
 class Personalization(BaseModel):
     leads: list[LeadVariables]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: autopilot (Campaign Strategist, Autopilot Reviewer, Reply Handler,
+# Performance Analyst)
+# ---------------------------------------------------------------------------
+
+
+class PlannedCampaign(BaseModel):
+    name: str = Field(description="Short, specific campaign name, under 60 characters.")
+    priority: int = Field(description="1 = launch first.")
+    goal: str
+    offer_or_lead_magnet: str
+    cta_type: Literal["meeting", "interest_check", "resource", "referral"]
+    segment_hint: str = Field(description="Industry, size, region, persona and trigger in one line.")
+    regions: list[str]
+    target_contacts_per_month: int
+    notes: str = Field(description="Hypothesis, lead angle and the proof ids that back it.")
+    why_now: str
+    expected_signal: str = Field(description="The result that would make us scale or kill this bet.")
+    risks: list[str]
+
+
+class CampaignPlan(BaseModel):
+    campaigns: list[PlannedCampaign]
+    skipped_ideas: list[str] = Field(description="Ideas considered and dropped, each with the reason.")
+
+
+class Review(BaseModel):
+    approve: bool
+    blocking_reasons: list[str]
+    notes: list[str]
+    confidence: int = Field(description="1-5; 1-2 means a person should decide.")
+
+
+ReplyCategory = Literal["interested", "question", "objection", "referral", "not_now", "not_interested",
+                        "unsubscribe", "out_of_office", "wrong_person", "bounce_or_auto"]
+
+
+class ReplyDecision(BaseModel):
+    reply_id: str
+    category: ReplyCategory
+    summary: str = Field(description="One line: what they said.")
+    answer: str = Field(description="Plain-text answer to send, or empty string when none is needed.")
+    needs_human: bool
+    follow_up_days: int = Field(description="Days until a follow-up for not_now / out_of_office; 0 if none.")
+    referred_contact: str = Field(description="Name or email of the person they referred to, or empty.")
+
+
+class ReplyDecisions(BaseModel):
+    decisions: list[ReplyDecision]
+
+
+class CampaignVerdict(BaseModel):
+    campaign: str
+    decision: Literal["scale", "iterate_copy", "retarget", "stop", "too_early"]
+    reason: str
+    winning_variant: str = Field(description="Variant id that is ahead, or empty.")
+
+
+class PerformanceReport(BaseModel):
+    summary: str
+    verdicts: list[CampaignVerdict]
+    learnings: list[str]
+    next_campaign_ideas: list[str]

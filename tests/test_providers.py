@@ -137,3 +137,33 @@ def test_supabase_event_log_posts_and_never_raises():
 
     SupabaseEventLog("https://p.supabase.co", "svc", http=httpx.Client(transport=httpx.MockTransport(down))).emit(
         "x", client="northwind")
+
+
+def test_instantly_replies_answer_interest_and_blocklist():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, dict(req.url.params), json.loads(req.content) if req.content else None))
+        if req.url.path == "/api/v2/emails":
+            return httpx.Response(200, json={"items": [{
+                "id": "e1", "thread_id": "t1", "from_address_email": "Pat@Acme.com", "lead": "pat@acme.com",
+                "eaccount": "dana@x.com", "subject": "Re: close", "body": {"text": "Tell me more"}}]})
+        if req.url.path == "/api/v2/campaigns/analytics/steps":
+            return httpx.Response(200, json=[{"step": 0, "variant": 1, "sent": 40, "unique_replies": 2}])
+        return httpx.Response(200, json={})
+
+    i = Instantly("key", client=client("https://api.instantly.ai/api/v2", handler), sleep=lambda s: None)
+    [r] = i.list_replies("cmp")
+    assert (r["id"], r["from"], r["text"]) == ("e1", "pat@acme.com", "Tell me more")
+    assert seen[0][2]["email_type"] == "received" and seen[0][2]["campaign_id"] == "cmp"
+    i.send_reply(reply_to_id="e1", eaccount="dana@x.com", subject="Re: close", text="Yes <b>sure</b>\n\nDana")
+    body = seen[-1][3]
+    assert seen[-1][1] == "/api/v2/emails/reply" and body["subject"] == "Re: close"
+    assert body["reply_to_uuid"] == "e1" and "&lt;b&gt;" in body["body"]["html"]
+    i.set_interest("cmp", "pat@acme.com", "interested")
+    assert seen[-1][1] == "/api/v2/leads/update-interest-status" and seen[-1][3]["interest_value"] == 1
+    i.set_interest("cmp", "pat@acme.com", "question")                 # no Instantly status for this: no call
+    assert seen[-1][1] == "/api/v2/leads/update-interest-status" and len(seen) == 3
+    i.block("pat@acme.com")
+    assert seen[-1][1] == "/api/v2/block-lists-entries" and seen[-1][3] == {"bl_value": "pat@acme.com"}
+    assert i.step_stats("cmp") == [{"step": 0, "variant": 1, "sent": 40, "replies": 2}]

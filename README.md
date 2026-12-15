@@ -1,6 +1,6 @@
-# gtm-engine: outbound GTM agents (Phases 1-2)
+# gtm-engine: outbound GTM agents (Phases 1-3)
 
-Agents that take a client from an intake form to a live, deliverability-guarded cold email campaign. Phase 1 writes strategy and copy. Phase 2 builds and qualifies the list, personalizes each email, and launches it in Instantly. People approve at two gates. Replies and booking come in Phase 3.
+Agents that take a client from an intake form to a live, deliverability-guarded cold email campaign. Phase 1 writes strategy and copy. Phase 2 builds and qualifies the list, personalizes each email, and launches it in Instantly. People approve at two gates, or the Autopilot does it for them (Phase 3), which also plans campaigns, answers replies and learns from results.
 
 ```
 intake.yaml + inputs/ + website
@@ -34,6 +34,11 @@ intake.yaml + inputs/ + website
 | Personalizer | `gtm/skills/personalizer.md` + checks in `gtm/agents/researcher.py` | values for the sequence's `{{variables}}` |
 | Campaign Operator | `gtm/operator.py` (code) | Instantly campaign + uploaded leads |
 | Deliverability Guardian | `gtm/guardian.py` (code) | ok / throttle / pause / block decisions |
+| Campaign Strategist | `gtm/skills/campaign_strategist.md` | `CampaignPlan`: briefs for the next campaigns |
+| Autopilot Reviewer | `gtm/skills/autopilot_reviewer.md` + code checks | approve or redo, in place of a person |
+| Reply Handler | `gtm/skills/reply_handler.md` | category, answer, stop/suppress per reply |
+| Performance Analyst | `gtm/skills/performance_analyst.md` | `PerformanceReport`: verdicts and learnings |
+| Autopilot | `gtm/autopilot.py` (code) | runs everything above, hourly |
 
 ## Setup
 
@@ -113,6 +118,32 @@ Every step is safe to re-run. `build-list` continues from the next search page a
 - **Hard caps in code** (`Caps` in `gtm/config.py`): 30 emails per inbox per day, inboxes need a warmup score of 85 or more, and no open or link tracking. After 50 sends, the Guardian halves the daily limit at a 2% bounce rate or 0.1% complaint rate, and pauses the campaign at 3% or 0.3%. A paused campaign's ceiling stays at 0 until a person runs `gtm guardian-reset ... --limit N --by <name>`. Caps can be tightened through the environment, never loosened past the absolute limits.
 - **Personalization can't invent facts.** The researcher must cite a URL for each fact, and business facts only. The personalizer may only use those notes. Code rejects values that are long, contain links, placeholders, exclamation marks, flattery or banned phrases, or have no source, and uses the copy's fallback line instead.
 - **Credits are capped.** Enrichment stops at `max_enrichment_credits`. Search is done first and suppression is applied before any paid lookup.
+
+## Phase 3: Autopilot
+
+Turn it on per client with `autopilot.json` in the client's folder (the GTM Engine page writes it):
+
+```json
+{"enabled": true, "sender_emails": ["arslan@getyurocket.com"], "reply_mode": "draft",
+ "max_active_campaigns": 2, "leads_per_campaign": 300, "auto_activate": true}
+```
+
+Every run (the app queues one per enabled client every hour, and right after a person acts on the page) does:
+
+1. **Replies.** The Reply Handler classifies each new reply. Unsubscribes and clear no's go to the client's `suppression.txt` (unsubscribes also to the Instantly blocklist). Interest is marked in Instantly. Answers are sent when `reply_mode` is `send` and the agent is sure; otherwise they are saved as drafts in `campaigns/<c>/replies.jsonl` for a person. Hostile, legal, pricing and unclear replies are always drafts.
+2. **Guard.** The Deliverability Guardian checks every live campaign, so the bounce check runs even without `GTM_GUARD_CLIENTS`.
+3. **Analyze.** Once a day, the Performance Analyst judges each live campaign (`scale`, `iterate_copy`, `retarget`, `stop`, `too_early`) and keeps the learnings. A `stop` campaign gets no new leads; learnings feed the next plan.
+4. **Plan.** The Campaign Strategist writes briefs until the client has `max_active_campaigns` running, never overlapping existing ones.
+5. **Advance.** Each campaign moves on: campaign target, review, emails, review, list, qualify, research, launch, activate. The Autopilot Reviewer approves only when the code checks pass (proof ids exist, scoring sums to 100, the Copy Critic passed) and it is confident (`min_reviewer_confidence`). Otherwise the step is redone with the reasons, up to `max_redos` times, then it waits for a person. Approvals are recorded as `autopilot` in `status.json`.
+
+A run stops at `max_usd_per_run` of Claude spend or `max_minutes_per_run`, and the next run continues. Missing keys or inboxes never fail a run: the campaign waits, and `autopilot/status.json` says what it needs. People read `autopilot/log.md`.
+
+```bash
+gtm plan northwind --count 2        # just the Campaign Strategist
+gtm autopilot northwind --once      # one full run by hand
+```
+
+All Phase 2 limits still apply in code: verified emails only, suppression, credit caps, the Guardian's caps and pauses (only a person lifts a Guardian pause).
 
 ## Treg and the cost rule
 
