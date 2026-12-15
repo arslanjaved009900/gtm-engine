@@ -40,7 +40,7 @@ from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
 from gtm.leadpool import funnel, lead_pools, seed_from_pool
 from gtm.leads import LeadStore, now
-from gtm.operator import LaunchError, LaunchRecord
+from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
 from gtm.store import ClientStore, GateError, slugify
 
@@ -65,11 +65,11 @@ class AutopilotSettings(BaseModel):
                                                  "'off' leaves replies alone.")
     max_active_campaigns: int = 2
     leads_per_campaign: int = 300
-    list_batch: int = 40                  # leads per list step: short steps, visible progress
+    list_batch: int = 100                 # leads per list step; scoring is cheap, the email lookup only for fits
     research_accounts_per_run: int = 40
     min_reviewer_confidence: int = 3
     max_redos: int = 2
-    max_usd_per_run: float = 8.0
+    max_usd_per_run: float = 5.0
     max_minutes_per_run: float = 35.0
     guidance: str = Field("", description="Free text for the Campaign Strategist, e.g. focus or exclusions.")
     # Defaults written into every brief the strategist creates (Phase 2 fields).
@@ -84,6 +84,8 @@ class AutopilotSettings(BaseModel):
     min_fit_score: int = 60
     sending_timezone: str = "America/Detroit"
     sending_window: str = "09:00-17:00"
+    sender_company: str = Field("", description="Company name the emails sign with, e.g. 'YuRocket'. Empty: "
+                                                "the business profile's company name.")
 
 
 def load_settings(store: ClientStore) -> AutopilotSettings:
@@ -320,6 +322,7 @@ class Autopilot:
         if self._sender() is None:
             return
         for name, rec in self.live_campaigns():
+            self._apply_settings(name, rec)
             if rec.get("status") == "paused":
                 continue
             d = self.pipe.guard(name)
@@ -327,6 +330,31 @@ class Autopilot:
                 self.report.actions.append(f"{name}: Guardian {d.action}d sending ({'; '.join(d.reasons)})")
             if d.action == "pause":
                 self.report.waiting.append(f"a person to check {name}, paused for bounces or complaints")
+
+    def _apply_settings(self, name: str, rec: dict) -> None:
+        """Bring a live campaign's schedule and opt-out header up to the current settings, once, and
+        note its Instantly workspace so the app can subscribe it to reply webhooks."""
+        sender = self._sender()
+        if rec.get("settings_version", 0) >= SETTINGS_VERSION or not hasattr(sender, "update_campaign"):
+            return
+        try:
+            data = sender.update_campaign(rec["campaign_id"], sending_settings(self.pipe._brief(name)))
+        except Exception as exc:  # noqa: BLE001 - a settings refresh must not stop the guard
+            log.warning("Could not update %s sending hours: %s", name, exc)
+            return
+        try:                                   # separate call: a rejected header must not undo the hours
+            sender.update_campaign(rec["campaign_id"], UNSUBSCRIBE_HEADER)
+            header = True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Instantly did not take the unsubscribe header for %s: %s", name, exc)
+            header = False
+        rec.update(settings_version=SETTINGS_VERSION, unsubscribe_header=header,
+                   **({"organization": data["organization"]} if isinstance(data, dict) and data.get("organization")
+                      else {}))
+        LaunchRecord(self.store.dir / "campaigns" / name).save(rec)
+        self.report.actions.append(f"{name}: sending hours updated in Instantly"
+                                   + (", unsubscribe header on" if header else
+                                      "; Instantly did not take the unsubscribe header"))
 
     # ------------------------------------------------------------------ 3. analyze
     def analyze(self) -> None:
@@ -425,7 +453,8 @@ class Autopilot:
                 notes=f"{pc.notes}\nWhy now: {pc.why_now}\nScale or kill when: {pc.expected_signal}",
                 max_enrichment_credits=self.cfg.max_enrichment_credits, min_fit_score=self.cfg.min_fit_score,
                 sender_emails=self.cfg.sender_emails, daily_limit_per_inbox=self.cfg.daily_limit_per_inbox,
-                sending_timezone=self.cfg.sending_timezone, sending_window=self.cfg.sending_window)
+                sending_timezone=self.cfg.sending_timezone, sending_window=self.cfg.sending_window,
+                sender_company=self.cfg.sender_company)
             folder = self.store.dir / "campaigns" / slug
             folder.mkdir(parents=True, exist_ok=True)
             # JSON is valid YAML: the engine reads it as YAML, the GTM Engine page as JSON.

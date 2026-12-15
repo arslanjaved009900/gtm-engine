@@ -40,6 +40,7 @@ def reason_group(reason: str) -> str:
         r = r.split(":", 1)[1]
     elif r.startswith("research:"):
         return "ruled out by research"
+    r = re.sub(r"\s*\([^)]*\)", "", r)            # details in brackets vary per lead: not part of the group
     r = re.sub(r"\s+", " ", r).strip().strip(".").lower()
     return r[:80] or "other"
 

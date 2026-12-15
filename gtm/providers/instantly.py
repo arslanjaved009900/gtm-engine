@@ -120,6 +120,10 @@ class Instantly:
     def pause(self, campaign_id: str) -> None:
         self.api.request("POST", ENDPOINTS["pause"].format(id=campaign_id))
 
+    def update_campaign(self, campaign_id: str, fields: dict) -> dict:
+        """PATCH campaign settings; returns the campaign as Instantly now has it."""
+        return self.api.request("PATCH", ENDPOINTS["campaign"].format(id=campaign_id), json=fields) or {}
+
     def set_daily_limit(self, campaign_id: str, daily_limit: int) -> None:
         self.api.request("PATCH", ENDPOINTS["campaign"].format(id=campaign_id), json={"daily_limit": daily_limit})
 

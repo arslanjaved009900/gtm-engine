@@ -150,6 +150,7 @@ class CampaignBrief(BaseModel):
     sending_window: str = "09:00-17:00"
     sending_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5], description="0=Sunday.")
     daily_limit_per_inbox: int = Field(30, description="Requested; the Guardian can only lower it.")
+    sender_company: str = Field("", description="Company name the emails sign with; empty: the profile's name.")
 
 
 class SearchFilters(BaseModel):
