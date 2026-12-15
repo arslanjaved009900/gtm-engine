@@ -83,6 +83,9 @@ class ListReport:
     credits_left: int = 0
     waiting: int = 0
     exhausted: bool = False
+    companies_described: int = 0     # companies looked up for facts this run
+    prescored: int = 0               # leads scored before their email was looked up
+    prequalified: int = 0            # of those, how many fit (only these get an email lookup)
     notes: list[str] = field(default_factory=list)
 
     def reject(self, reason: str) -> None:
@@ -94,12 +97,13 @@ class ListBuilder:
     def __init__(self, *, client: str, campaign: str, leads: LeadStore, source: PeopleSource,
                  enrichers: list[Enricher], verifier: Verifier, events: EventLog,
                  suppression: Suppression, known_keys: set[str], known_emails: set[str],
-                 max_per_company: int):
+                 max_per_company: int, companies=None, prequalify=None):
         self.client, self.campaign = client, campaign
         self.leads, self.source, self.enrichers, self.verifier = leads, source, enrichers, verifier
         self.events, self.suppression = events, suppression
         self.known_keys, self.known_emails = known_keys, known_emails
         self.max_per_company = max_per_company
+        self.companies, self.prequalify = companies, prequalify
 
     def _emit(self, type: str, **data) -> None:
         self.events.emit(type, client=self.client, campaign=self.campaign, actor="list_builder", data=data)
@@ -238,6 +242,14 @@ class ListBuilder:
         all_leads = self.leads.load()
         self.search(filters, limit, all_leads, report)
         self.leads.save(all_leads)                       # checkpoint before spending credits
+        fresh = [lead for lead in all_leads if lead.status == "found" and not lead.email and lead.fit_score is None]
+        if fresh and self.companies is not None:        # company facts, so scoring has something to go on
+            report.companies_described = self.companies.describe(fresh)
+            self.leads.save(all_leads)
+        if fresh and self.prequalify is not None:       # score first: only fits get a paid email lookup
+            pre = self.prequalify(fresh)
+            report.prequalified, report.prescored = pre.qualified, pre.assessed
+            self.leads.save(all_leads)
         self.enrich(all_leads, brief.max_enrichment_credits, report)
         self.leads.save(all_leads)
         self.verify(all_leads, brief.allow_catch_all, report)

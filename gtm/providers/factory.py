@@ -54,4 +54,9 @@ def build_providers(client: str, settings: Settings, *, strict: bool = False) ->
             source = TregPeopleSource(treg, settings.data_dir / client / "treg_cursors.json",
                                       max_cost_usd=settings.treg_search_max_cost)
     enrichers = [available[name] for name in settings.enrichers if name in available]
-    return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=instantly), missing)
+    companies = None
+    if treg_key:
+        from gtm.providers.treg_company import TregCompanyData
+        companies = TregCompanyData(treg, settings.data_dir / client / "company_facts.json", jobs=settings.company_jobs)
+    return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=instantly,
+                           companies=companies), missing)

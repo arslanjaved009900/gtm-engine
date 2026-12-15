@@ -88,7 +88,7 @@ def test_plans_targets_writes_builds_and_launches_without_a_person(client, setti
         "Sequence": [seq],
         "Critique": [make_critique(seq)],
         "Assessments": [Assessments(assessments=[
-            LeadAssessment(lead_key=f"apollo:{i}", score=80, criteria_met=["Multi-entity"], disqualifier_hit="",
+            LeadAssessment(lead_key=f"apollo:{i}", score=80, criteria_met=["Multi-entity"], criteria_unknown=[], disqualifier_hit="",
                            reason="fits") for i in (1, 2)])],
         "Personalization": [Personalization(leads=[LeadVariables(lead_key="apollo:1", values=[VariableValue(
             name="personal_line", value="Saw Acme opened a Dublin entity this spring.",
