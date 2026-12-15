@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from gtm import activity
 import httpx2 as httpx
 
 from gtm.providers.base import ProviderError
@@ -30,7 +31,8 @@ class JsonClient:
         url = f"{self.base_url}{path}"
         for attempt in range(self.retries + 1):
             try:
-                r = self.http.request(method, url, headers=self.headers, json=json, params=params)
+                with activity.waiting(self.vendor, f"{method} {path}"):
+                    r = self.http.request(method, url, headers=self.headers, json=json, params=params)
             except httpx.TransportError as e:
                 if attempt == self.retries:
                     raise ProviderError(f"{self.vendor} {method} {path}: {e}") from e

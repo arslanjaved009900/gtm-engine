@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, Field, ValidationError
 
+from gtm import activity
 from gtm.agents.analyst import analyze
 from gtm.agents.critic import judge
 from gtm.agents.replies import handle_replies
@@ -147,6 +148,9 @@ class Autopilot:
     def _put(self, name: str, cs: CampaignState) -> None:
         cs.updated_at = now()
         self.state["campaigns"][name] = cs.__dict__
+        # Keep status.json current during the run so the page shows each campaign's stage live.
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(self.state, indent=2))
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,6 +238,7 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 1. replies
     def replies(self) -> None:
+        activity.step("reply_handler", "Reading replies")
         sender = self._sender()
         if self.cfg.reply_mode == "off" or sender is None or not hasattr(sender, "list_replies"):
             return
@@ -301,6 +306,7 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 2. guard
     def guard(self) -> None:
+        activity.step("guardian", "Checking bounces and sending health")
         if self._sender() is None:
             return
         for name, rec in self.live_campaigns():
@@ -314,6 +320,7 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 3. analyze
     def analyze(self) -> None:
+        activity.step("analyst", "Analysing campaign results")
         sender = self._sender()
         last = self.state.get("last_analysis") or ""
         if sender is None or (last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(hours=23)):
@@ -376,6 +383,7 @@ class Autopilot:
         return out
 
     def plan(self) -> None:
+        activity.step("strategist", "Planning the next campaigns")
         open_slots = self.cfg.max_active_campaigns - len(self.active())
         if open_slots <= 0:
             return
@@ -432,7 +440,10 @@ class Autopilot:
         cs.waiting_for = ""
         for _ in range(12):                        # bounded: each pass does at most one step
             self._check_budget()
+            seen = len(self.report.actions)
             step = self._next_step(name, cs)
+            for line in self.report.actions[seen:]:
+                activity.note(line)
             self._put(name, cs)
             if step is None:
                 break
@@ -559,6 +570,7 @@ class Autopilot:
 
     # ------------------------------------------------------------------ approvals
     def _gate(self, name: str, cs: CampaignState, doc: str):
+        activity.step("reviewer", f"Reviewing the {'campaign target' if doc == 'campaign_icp' else 'emails'}", name)
         if not self.cfg.auto_approve:
             self._wait(cs, f"a person to approve the {'campaign target' if doc == 'campaign_icp' else 'emails'}")
             return None

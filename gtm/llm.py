@@ -18,6 +18,7 @@ from typing import Protocol, TypeVar
 import anthropic
 from pydantic import BaseModel
 
+from gtm import activity
 from gtm.config import Settings
 
 log = logging.getLogger(__name__)
@@ -73,7 +74,12 @@ class ClaudeLLM:
         return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
 
     def structured(self, *, system: str, prompt: str, schema: type[T], effort: str) -> T:
-        response = self.client.beta.messages.parse(
+        with activity.waiting("Claude", schema.__name__):
+            response = self._parse(system, prompt, schema, effort)
+        return self._finish_structured(response, schema)
+
+    def _parse(self, system, prompt, schema, effort):
+        return self.client.beta.messages.parse(
             model=self.settings.model,
             max_tokens=self.settings.max_tokens,
             system=self._system(system),
@@ -84,6 +90,8 @@ class ClaudeLLM:
             fallbacks="default",
             messages=[{"role": "user", "content": prompt}],
         )
+
+    def _finish_structured(self, response, schema):
         self.cost_usd += usage_cost(response.usage)
         self._check_stop(response)
         parsed = response.parsed_output
@@ -96,17 +104,18 @@ class ClaudeLLM:
     def research(self, *, system: str, prompt: str, effort: str) -> str:
         messages: list[dict] = [{"role": "user", "content": prompt}]
         for _ in range(MAX_PAUSE_RESUMES + 1):
-            response = self.client.beta.messages.create(
-                model=self.settings.model,
-                max_tokens=self.settings.max_tokens,
-                system=self._system(system),
-                thinking={"type": "adaptive"},
-                output_config={"effort": effort},
-                tools=WEB_TOOLS,
-                betas=[FALLBACK_BETA],
-                fallbacks="default",
-                messages=messages,
-            )
+            with activity.waiting("Claude", "web research"):
+                response = self.client.beta.messages.create(
+                    model=self.settings.model,
+                    max_tokens=self.settings.max_tokens,
+                    system=self._system(system),
+                    thinking={"type": "adaptive"},
+                    output_config={"effort": effort},
+                    tools=WEB_TOOLS,
+                    betas=[FALLBACK_BETA],
+                    fallbacks="default",
+                    messages=messages,
+                )
             self.cost_usd += usage_cost(response.usage)
             if response.stop_reason == "pause_turn":
                 # A long server-tool turn paused; send it back so the server continues.

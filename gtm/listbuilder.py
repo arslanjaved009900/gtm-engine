@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from gtm import activity
 from gtm.events import EventLog
 from gtm.leads import Lead, LeadStore
 from gtm.providers.base import Enricher, PeopleSource, Verifier
@@ -117,7 +118,9 @@ class ListBuilder:
                 per_company[company_key(lead)] = per_company.get(company_key(lead), 0) + 1
         exclude = [k.lower() for k in filters.exclude_keywords if k.strip()]
 
+        activity.step("list_builder", f"Searching for people ({self.source.name})", total=limit, unit="new leads")
         for _ in range(MAX_PAGES_PER_RUN):
+            activity.progress(report.added)
             if report.added >= limit:
                 break
             result = self.source.search(filters, page)
@@ -212,9 +215,11 @@ class ListBuilder:
     # ----- step 3: verification ---------------------------------------------------
     def verify(self, all_leads: list[Lead], allow_catch_all: bool, report: ListReport) -> None:
         counts: dict[str, int] = {}
-        for lead in all_leads:
-            if lead.status != "enriched":
-                continue
+        todo = [lead for lead in all_leads if lead.status == "enriched"]
+        if todo:
+            activity.step("list_builder", "Verifying emails", total=len(todo), unit="emails")
+        for i, lead in enumerate(todo):
+            activity.progress(i)
             if lead.verification not in ("verified", "catch_all"):   # not already checked upstream
                 lead.verification = self.verifier.verify(lead.email)
             counts[lead.verification] = counts.get(lead.verification, 0) + 1
