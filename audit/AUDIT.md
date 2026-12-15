@@ -28,3 +28,18 @@ A Python engine (`gtm/`) that takes a client from an intake form to a live cold-
 6. **Deliverability caps can't be changed from Settings.** `GTM_MAX_DAILY_PER_INBOX` and `GTM_MIN_WARMUP_SCORE` can only be set as environment variables. The SQL whitelist allows only the 3 Treg settings. (This may be deliberate.)
 7. **The Claude cost shown on the page uses prices hardcoded in `gtm/llm.py`**, so it's only an estimate.
 8. **The live settings page is in the YuRocket app** (`app.yurocket.com/settings/gtm-engine`), which isn't in this repo, and neither is the `gtm-engine-worker` edge function. This audit covers `dashboard/`, the standalone version, and the engine side of the job queue.
+
+## Live check, 15 Dec 2026 (client `yurocket-b2b`)
+Checked against the GitHub Actions runs and the `gtm_engine` tables in the shared Supabase project (read-only).
+
+**Working:** one job ran end to end. On 13 Dec, `intake` built business profile v1 (Claude cost $0.42) and saved it back to the page with its readable copy, the website research and `status.json`.
+
+**Current state:** the profile is **waiting for your approval** (`approved: false`). Nothing else is queued, so the pipeline is idle until it's approved and the next step is queued.
+
+Issues:
+1. **The job waited about 17 hours to run.** It was queued 13 Dec 00:50 and started at 17:40. The page didn't start the workflow (no GitHub token saved there), and GitHub ran the 3-hourly schedule only about once a day (runs on 13, 14 and 15 Dec only). Fix: save a GitHub token on the page so it starts the run immediately.
+2. **The Apollo key is missing.** List building can't run without it.
+3. **The key checks are out of date.** They tested `*_YUROCKET` keys that were later re-saved as all-client keys, and "Check API keys" has not run since. Re-run that workflow after adding Apollo.
+4. **The intake is thin**, so the profile has 17 open questions. Empty: sender name, title and background, booking link, tone, competitors, objections, guardrails; `inputs/notes.md` is blank. The copy steps will have little to work with until these are filled in.
+5. **Possible typo in the only proof point:** "Stringer Sports". The YuRocket connectors list a client named "Stinger Sports". Confirm the name before any email uses it.
+6. **A leftover client `yurocket`** exists with an almost empty intake (name and website only). Delete it, or use it instead of `yurocket-b2b`.
