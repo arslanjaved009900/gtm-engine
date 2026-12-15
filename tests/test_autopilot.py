@@ -92,7 +92,7 @@ def test_plans_targets_writes_builds_and_launches_without_a_person(client, setti
                            reason="fits") for i in (1, 2)])],
         "Personalization": [Personalization(leads=[LeadVariables(lead_key="apollo:1", values=[VariableValue(
             name="personal_line", value="Saw Acme opened a Dublin entity this spring.",
-            source_url="https://acme.com/news", used_fallback=False)])]), Personalization(leads=[])],
+            source_url="https://acme.com/news", used_fallback=False)], exclude_reason="")]), Personalization(leads=[])],
     })
     sender = FakeSender()
     pipe = make_pipe(client, settings, llm, sender=sender, source=FakeSource([leads]),

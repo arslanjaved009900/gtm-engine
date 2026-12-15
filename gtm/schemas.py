@@ -280,6 +280,9 @@ class VariableValue(BaseModel):
 class LeadVariables(BaseModel):
     lead_key: str
     values: list[VariableValue]
+    exclude_reason: str = Field(description=(
+        "Empty to email this lead. Otherwise one sentence why not: the notes show the company is a "
+        "competitor or not a fit, or confirm the campaign's trigger is absent."))
 
 
 class Personalization(BaseModel):

@@ -82,20 +82,25 @@ def build_campaign(*, name: str, seq: Sequence, brief: CampaignBrief, senders: l
     }
 
 
-def lead_payload(lead: Lead, sender_first_name: str) -> dict:
+# Variables about the sender, not the lead: filled at upload, never asked of the Personalizer.
+SENDER_VARS = {"sender_first_name", "sender_company"}
+
+
+def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -> dict:
     return {
         "email": lead.email,
         "first_name": lead.first_name,
         "last_name": lead.last_name,
         "company_name": lead.company_name,
         "website": lead.company_domain,
-        "custom_variables": {**lead.variables, "title": lead.title, "sender_first_name": sender_first_name},
+        "custom_variables": {**lead.variables, "title": lead.title, "sender_first_name": sender_first_name,
+                             **({"sender_company": sender_company} if sender_company else {})},
     }
 
 
 def required_variables(seq: Sequence) -> set[str]:
     used = {m for v in seq.variants for s in v.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")}
-    return used - set(BUILTIN_VARS) - {"title", "sender_first_name"}
+    return used - set(BUILTIN_VARS) - {"title"} - SENDER_VARS
 
 
 def ready_leads(leads: list[Lead], seq: Sequence) -> tuple[list[Lead], list[str]]:
