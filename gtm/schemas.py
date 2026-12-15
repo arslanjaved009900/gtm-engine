@@ -358,3 +358,25 @@ class PerformanceReport(BaseModel):
     verdicts: list[CampaignVerdict]
     learnings: list[str]
     next_campaign_ideas: list[str]
+
+
+# --------------------------------------------------------------------------- team chat
+
+ChatAgent = Literal["strategist", "icp", "reviewer", "list_builder", "qualifier", "copywriter", "critic",
+                    "researcher", "personalizer", "operator", "guardian", "reply_handler", "analyst", "team"]
+
+
+class ChatRoute(BaseModel):
+    """Where a person's chat message goes and what they want."""
+    agent: ChatAgent = Field(description="The agent the message is for; 'team' when it is general.")
+    campaign: str = Field(description="The campaign slug it is about, exactly as listed, or empty.")
+    intent: Literal["instruction", "question", "action", "chat"] = Field(
+        description="instruction: change how an agent works; question: wants an answer; action: pause or "
+                    "resume a campaign; chat: greeting or thanks.")
+    action: Literal["none", "pause", "resume"]
+    summary: str = Field(description="The instruction or question in one plain sentence, kept faithful.")
+
+
+class ChatAnswer(BaseModel):
+    answer: str = Field(description="Plain answer, at most 4 sentences, from the data given; say so when "
+                                    "the data does not show it.")
