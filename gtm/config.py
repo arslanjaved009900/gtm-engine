@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +72,17 @@ class Settings:
             "analyst": "high",
         }
     )
+    # Model per task. Volume work goes to cheaper models; a task not listed uses `model`.
+    # Keys are the output schema name (structured calls) or the research task. A failed call on a
+    # cheaper model is retried once on `model`. Override with GTM_MODEL_ROUTES='{"Assessments": "..."}'.
+    models: dict[str, str] = field(default_factory=lambda: {
+        **{"Assessments": "claude-haiku-5-5",          # lead scoring: hundreds per campaign
+           "Personalization": "claude-sonnet-5-5",     # one opener per lead
+           "account_research": "claude-sonnet-5-5"},   # web research per company
+        **json.loads(_env("GTM_MODEL_ROUTES", "{}"))})
+    # Effort for routed tasks (overrides the agent's effort when the task is routed).
+    model_efforts: dict[str, str] = field(default_factory=lambda: {
+        "Assessments": "low", "Personalization": "medium", "account_research": "low"})
     max_revision_rounds: int = 2
     min_average_score: float = 4.0
     caps: Caps = field(default_factory=_caps)

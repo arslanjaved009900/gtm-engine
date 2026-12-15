@@ -25,7 +25,8 @@ def research_account(llm: LLM, settings: Settings, lead: Lead, icp: CampaignICP,
         block("seller", brain.one_liner),
         f"Research {lead.company_name} ({lead.company_domain}).",
     ])
-    return llm.research(system=skill("account_researcher"), prompt=prompt, effort=settings.effort["account_research"])
+    return llm.research(system=skill("account_researcher"), prompt=prompt, effort=settings.effort["account_research"],
+                        task="account_research")
 
 
 def personalize(llm: LLM, settings: Settings, leads: list[Lead], notes: str,
