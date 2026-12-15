@@ -242,8 +242,8 @@ def test_research_needs_g2_and_falls_back_safely(store, settings):
     hype = VariableValue(name="personal_line", value="Love what you're doing at Acme, amazing growth!",
                          source_url="https://acme.com", used_fallback=False)
     llm = FakeLLM({"Personalization": [
-        Personalization(leads=[LeadVariables(lead_key="apollo:1", values=[good]),
-                               LeadVariables(lead_key="apollo:2", values=[hype])]),
+        Personalization(leads=[LeadVariables(lead_key="apollo:1", values=[good], exclude_reason=""),
+                               LeadVariables(lead_key="apollo:2", values=[hype], exclude_reason="")]),
         Personalization(leads=[]),                                    # hooli: model returned nothing
     ]})
     p = pipeline(store, settings, llm=llm)
@@ -430,3 +430,33 @@ def test_profile_only_leads_take_their_domain_from_the_email(store, settings):
     leads = {lead.key: lead for lead in p.lead_store(C).load()}
     assert leads["treg:1"].company_domain == "acme.com" and leads["treg:1"].status == "verified"
     assert leads["treg:2"].reject_reason == "personal email address"
+
+
+def test_research_can_rule_a_lead_out(store, settings):
+    _qualified(store, settings)
+    _approve_sequence(store)
+    line = VariableValue(name="personal_line", value="Saw Acme opened a second entity in Dublin this spring.",
+                         source_url="https://acme.com/news", used_fallback=False)
+    llm = FakeLLM({"Personalization": [
+        Personalization(leads=[LeadVariables(lead_key="apollo:1", values=[line], exclude_reason=""),
+                               LeadVariables(lead_key="apollo:2", values=[], exclude_reason="Competitor: sells the same service.")]),
+        Personalization(leads=[LeadVariables(lead_key="apollo:3", values=[], exclude_reason="No open controller role found.")]),
+    ]})
+    p = pipeline(store, settings, llm=llm)
+    r = p.research(C)
+    leads = {lead.key: lead for lead in p.lead_store(C).load()}
+    assert leads["apollo:1"].status == "researched"
+    assert leads["apollo:2"].reject_reason == "research: Competitor: sells the same service."
+    assert leads["apollo:3"].status == "rejected"
+    assert r.excluded == 2
+
+
+def test_sender_details_are_filled_at_upload_not_required_per_lead():
+    from gtm.operator import SENDER_VARS, lead_payload, required_variables
+    seq = make_sequence()
+    seq.variants[0].steps[0].body += "\n\n{{sender_first_name}} at {{sender_company}}"
+    assert not (required_variables(seq) & SENDER_VARS)
+    lead = person(1, "acme.com")
+    lead.email, lead.variables = "pat@acme.com", {"personal_line": "x", "sender_company": ""}
+    cv = lead_payload(lead, "Arslan", "YuRocket")["custom_variables"]
+    assert cv["sender_company"] == "YuRocket" and cv["sender_first_name"] == "Arslan"

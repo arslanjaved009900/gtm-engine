@@ -488,7 +488,8 @@ class Autopilot:
         if counts.get("qualified"):
             r = self.pipe.research(name, max_accounts=cfg.research_accounts_per_run)
             cs.stage = "researching"
-            self.report.actions.append(f"{name}: researched {r.accounts} companies for {r.leads} leads")
+            self.report.actions.append(f"{name}: researched {r.accounts} companies for {r.leads} leads"
+                                       + (f", left out {r.excluded} the research ruled out" if r.excluded else ""))
             return True if r.leads else None
         if counts.get("researched"):
             return self._launch(name, cs)

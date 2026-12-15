@@ -74,6 +74,7 @@ class ResearchReport:
     leads: int = 0
     with_research: int = 0
     fallbacks: int = 0
+    excluded: int = 0            # research showed the lead should not be emailed
     problems: list[str] = field(default_factory=list)
 
 
@@ -296,6 +297,11 @@ class Pipeline:
             result = personalize(self.llm, self.settings, group, notes, seq.personalization_variables, icp)
             by_key = {r.lead_key: r for r in result.leads}
             for lead in group:
+                why = (getattr(by_key.get(lead.key), "exclude_reason", "") or "").strip()
+                if why:                                # research shows this lead should not get the email
+                    lead.reject(f"research: {why}"[:300])
+                    report.excluded += 1
+                    continue
                 problems = apply_values(lead, by_key.get(lead.key), seq.personalization_variables)
                 report.problems += problems
                 report.leads += 1
@@ -353,7 +359,8 @@ class Pipeline:
         first = sender_first_name(brain)
         uploaded = 0
         if ready:
-            totals = p.sender.add_leads(rec["campaign_id"], [lead_payload(lead, first) for lead in ready])
+            totals = p.sender.add_leads(rec["campaign_id"], [lead_payload(lead, first, brain.company_name)
+                                                             for lead in ready])
             for lead in ready:
                 lead.move("uploaded")
             uploaded = len(ready)
