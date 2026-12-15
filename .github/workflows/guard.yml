@@ -1,0 +1,54 @@
+# Hourly bounce check (Deliverability Guardian) for every live campaign of the clients listed in
+# the GTM_GUARD_CLIENTS repository variable (Settings → Secrets and variables → Actions →
+# Variables, e.g. "yurocket-b2b,northwind"). It halves a campaign's daily limit at a 2% bounce or
+# 0.1% complaint rate and pauses it at 3% or 0.3%. Only a person can raise the limit again.
+# A paused or slowed campaign shows as a warning on the run; a failed check fails the run, and
+# GitHub emails the repository owner.
+# Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+name: Bounce check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 * * * *"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: bounce-check
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+      GTM_GUARD_CLIENTS: ${{ vars.GTM_GUARD_CLIENTS }}
+    steps:
+      - name: Anything to watch?
+        id: peek
+        run: |
+          if [ -z "$GTM_GUARD_CLIENTS" ]; then
+            echo "No clients to watch: set the GTM_GUARD_CLIENTS repository variable."
+            echo "watch=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "Watching: $GTM_GUARD_CLIENTS"
+            echo "watch=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.peek.outputs.watch == 'yes'
+        uses: actions/checkout@v4
+      - if: steps.peek.outputs.watch == 'yes'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - if: steps.peek.outputs.watch == 'yes'
+        run: pip install -e .
+      - if: steps.peek.outputs.watch == 'yes'
+        name: Load keys from the GTM Engine page
+        run: python -m gtm.worker_env
+      - if: steps.peek.outputs.watch == 'yes'
+        name: Check bounces and complaints
+        run: python -m gtm.guard_jobs

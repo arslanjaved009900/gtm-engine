@@ -356,3 +356,64 @@ def test_guard_throttles_live_campaign(store, settings):
     assert p.guard(C).action == "throttle" and sender.limits == [15]
     p.guard(C)
     assert sender.limits == [15]                                      # one step down, not a slide to zero
+
+
+# ----------------------------------------------------------------------------- hourly bounce check
+class GuardGateway:
+    """Stands in for the worker gateway: serves one client's folder and records pushes."""
+
+    def __init__(self, client_dir):
+        self.files = {p.relative_to(client_dir).as_posix(): p.read_text()
+                      for p in client_dir.rglob("*") if p.is_file()}
+        self.pushed = []
+
+    def __call__(self, action, **body):
+        if action == "pull":
+            return {"files": [{"path": p, "content": c} for p, c in self.files.items()]}
+        if action == "push":
+            self.pushed.extend(body["files"])
+            self.files.update({f["path"]: f["content"] for f in body["files"]})
+            return {"ok": True}
+        raise AssertionError(action)
+
+
+def test_hourly_check_pauses_a_bouncing_campaign_and_saves_it_to_the_page(store, settings):
+    from gtm import guard_jobs
+    _researched(store, settings)
+    pipeline(store, settings).launch(C, activate=True)
+    gw = GuardGateway(store.dir)
+    sender = FakeSender(stats=CampaignStats(sent=500, bounced=20))       # 4% bounce
+
+    report = guard_jobs.run(["northwind"], gw, make_sender=lambda client: sender)
+
+    assert report.paused == [f"northwind/{C}"] and not report.errors
+    assert sender.paused == ["cmp-1"]
+    pushed = {f["path"] for f in gw.pushed}
+    assert {f"campaigns/{C}/launch.json", f"campaigns/{C}/guardian.json", "events.jsonl"} <= pushed
+    assert json.loads(gw.files[f"campaigns/{C}/launch.json"])["status"] == "paused"
+    assert json.loads(gw.files[f"campaigns/{C}/guardian.json"])["daily_limit_ceiling"] == 0
+
+    # Next hour: a paused campaign is left alone (only a person can restart it).
+    again = guard_jobs.run(["northwind"], gw, make_sender=lambda client: sender)
+    assert again.checked == [] and sender.paused == ["cmp-1"]
+
+
+def test_hourly_check_skips_unlaunched_campaigns_and_keeps_going_after_a_failure(store, settings):
+    from gtm import guard_jobs
+    gw = GuardGateway(store.dir)                                         # nothing launched yet
+
+    def broken(action, **body):
+        raise SystemExit("Worker gateway refused pull: 500")
+
+    calls = {"other": broken, "northwind": gw}
+    report = guard_jobs.run(["other", "northwind"],
+                            lambda action, **body: calls[body["client"]](action, **body),
+                            make_sender=lambda client: FakeSender())
+    assert report.checked == [] and gw.pushed == []
+    assert len(report.errors) == 1 and report.errors[0].startswith("other:")
+
+
+def test_clients_to_watch_parses_the_repository_variable():
+    from gtm.guard_jobs import clients_to_watch
+    assert clients_to_watch(" yurocket-b2b, Northwind,,yurocket-b2b ") == ["yurocket-b2b", "northwind"]
+    assert clients_to_watch(None) == [] and clients_to_watch("") == []
