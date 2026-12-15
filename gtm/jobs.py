@@ -295,6 +295,9 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
             except SystemExit as exc:  # spend reporting must never fail the job
                 log.warning("Could not record spend: %s", exc)
             note += f" Claude cost about ${cost:.2f}."
+            by_task = getattr(pipe.llm, "cost_by_task", None)
+            if by_task:   # where the money went, most expensive first
+                note += " By task: " + ", ".join(f"{k} ${v:.2f}" for k, v in by_task.most_common(6)) + "."
         call("finish", job=job["id"], ok=ok, log=note)
         log.info("Job %s (%s %s %s): %s", job["id"], client, job.get("campaign") or "", job["command"], note)
         return ok

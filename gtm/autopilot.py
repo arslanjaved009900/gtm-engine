@@ -208,7 +208,9 @@ class Autopilot:
             if not (self.store.is_approved("brain") and self.store.is_approved("general_icp")):
                 self.report.waiting.append("a person to approve the business profile and the ideal customer")
                 return self.report
-            for step in (self.replies, self.guard, self.analyze, self.plan, self.advance_all):
+            # Plan again after advancing: a campaign that stops or completes its list in this run
+            # frees its slot, and the strategist fills it now instead of an hour later.
+            for step in (self.replies, self.guard, self.analyze, self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:

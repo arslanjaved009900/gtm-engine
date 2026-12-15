@@ -82,3 +82,31 @@ def test_every_agent_schema_builds_a_strict_request(schema_name):
             for v in node:
                 walk(v)
     walk(schema)
+
+
+def test_volume_tasks_go_to_cheaper_models_without_fallback():
+    from gtm.schemas import Assessments
+    llm, sent = make_llm([message([{"type": "text", "text": json.dumps({"assessments": []})}])])
+    llm.structured(system="S", prompt="p", schema=Assessments, effort="medium")
+    request, body = sent[0]
+    assert body["model"] == "claude-haiku-5-5" and body["output_config"]["effort"] == "low"
+    assert "fallbacks" not in body and "server-side-fallback" not in request.headers.get("anthropic-beta", "")
+    assert round(llm.cost_usd, 8) == round((10 * 0.10 + 20 * 0.50) / 1e6, 8)
+    assert list(llm.cost_by_task) == ["Assessments/claude-haiku-5-5"]
+
+
+def test_a_failed_cheap_call_escalates_once_to_the_default_model():
+    from gtm.schemas import Assessments
+    llm, sent = make_llm([message([], stop_reason="max_tokens"),
+                          message([{"type": "text", "text": json.dumps({"assessments": []})}])])
+    llm.structured(system="S", prompt="p", schema=Assessments, effort="medium")
+    assert [b["model"] for _, b in sent] == ["claude-haiku-5-5", "claude-opus-5-5"]
+    assert sent[1][1]["output_config"]["effort"] == "medium" and sent[1][1]["fallbacks"] == "default"
+
+
+def test_account_research_is_light_and_on_sonnet():
+    llm, sent = make_llm([message([{"type": "text", "text": "Notes."}])])
+    llm.research(system="S", prompt="p", effort="medium", task="account_research")
+    body = sent[0][1]
+    assert body["model"] == "claude-sonnet-5-5" and body["output_config"]["effort"] == "low"
+    assert [t["max_uses"] for t in body["tools"]] == [3, 4]

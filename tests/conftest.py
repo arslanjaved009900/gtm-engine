@@ -112,7 +112,7 @@ class FakeLLM:
         self.calls.append((schema.__name__, prompt))
         return self.answers[schema.__name__].pop(0)
 
-    def research(self, *, system, prompt, effort):
+    def research(self, *, system, prompt, effort, task="research"):
         self.calls.append(("research", prompt))
         return "Research notes: northwind.example sells close automation."
 

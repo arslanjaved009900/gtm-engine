@@ -134,3 +134,14 @@ def test_a_complete_live_list_frees_its_slot_but_keeps_sending(client, settings,
     assert cs.list_done and not cs.retired and cs.stage == "live"
     assert cs.stop_reason.startswith("list complete: 1 people uploaded")
     assert ap.active() == [] and [n for n, _ in ap.live_campaigns()] == [SLUG]   # replies still handled
+
+
+def test_a_slot_freed_during_the_run_is_planned_in_the_same_run(client, settings, campaign_icp):
+    write(client, "wholesale", [rejected(i, "fit score 40 < 70") for i in range(125)])
+    _approved(client, campaign_icp, "wholesale")
+    llm = FakeLLM({"CampaignPlan": [CampaignPlan(campaigns=[planned()], skipped_ideas=[])]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg(max_active_campaigns=1))
+    ap._put("wholesale", CampaignState(stage="building_list"))
+    ap.run()
+    assert ap._campaign("wholesale").retired
+    assert [n for n, _ in llm.calls] == ["CampaignPlan"] and (client.dir / "campaigns" / SLUG).exists()
