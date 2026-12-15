@@ -60,7 +60,7 @@ class AutopilotSettings(BaseModel):
                                                  "'off' leaves replies alone.")
     max_active_campaigns: int = 2
     leads_per_campaign: int = 300
-    list_batch: int = 100
+    list_batch: int = 40                  # leads per list step: short steps, visible progress
     research_accounts_per_run: int = 40
     min_reviewer_confidence: int = 3
     max_redos: int = 2
@@ -179,6 +179,13 @@ class Autopilot:
             raise OutOfBudget(f"Claude budget for this run (${self.cfg.max_usd_per_run:.2f}) used")
         if (self.clock() - self.started) / 60 >= self.cfg.max_minutes_per_run:
             raise OutOfBudget(f"time limit for this run ({self.cfg.max_minutes_per_run:.0f} min) reached")
+
+    def _set_deadline(self) -> None:
+        """Email lookups are one call per lead and can be slow: stop them when the run's time is up."""
+        left = self.cfg.max_minutes_per_run * 60 - (self.clock() - self.started)
+        for enricher in getattr(self.pipe.providers, "enrichers", None) or []:
+            if hasattr(enricher, "stop_at"):
+                enricher.stop_at = time.monotonic() + max(left, 0)
 
     # ------------------------------------------------------------------ main loop
     def run(self) -> RunReport:
@@ -480,6 +487,7 @@ class Autopilot:
             if "INSTANTLY_API_KEY" in self.missing:
                 self._wait(cs, "an Instantly API key on the GTM Engine page to verify emails")
                 return None
+            self._set_deadline()
             r = self.pipe.build_list(name, min(cfg.list_batch, cfg.leads_per_campaign - pool))
             cs.stage = "building_list"
             self.report.actions.append(f"{name}: list +{r.added} found, {r.verified} verified")

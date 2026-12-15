@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import traceback
 from pathlib import Path
 from typing import Callable
@@ -67,6 +68,50 @@ def changed_files(root: Path, client: str, before: dict[str, str]) -> list[dict]
         if before.get(rel) != text:
             out.append({"path": rel, "content": text})
     return out
+
+
+CHECKPOINT_SECONDS = 120
+
+
+class Checkpoint:
+    """Push the client's changed files to the page every couple of minutes while a job runs,
+    so long runs show their progress (leads found, stages reached) and a run that dies
+    part way keeps what it did. The final push after the job sends whatever is left."""
+
+    def __init__(self, root: Path, client: str, before: dict[str, str], call: Callable[..., dict],
+                 every: float = CHECKPOINT_SECONDS):
+        self.root, self.client, self.sent, self.call, self.every = root, client, dict(before), call, every
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def flush(self) -> int:
+        with self._lock:
+            files = changed_files(self.root, self.client, self.sent)
+            if files:
+                self.call("push", client=self.client, files=files)
+                self.sent.update({f["path"]: f["content"] for f in files})
+            return len(files)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.every):
+            try:
+                n = self.flush()
+                if n:
+                    log.info("Saved progress: %d file(s) pushed to the page.", n)
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - a checkpoint must never stop the job
+                log.warning("Could not save progress mid-run: %s", exc)
+
+    def start(self) -> "Checkpoint":
+        if self.every > 0:
+            self._thread = threading.Thread(target=self._loop, name="checkpoint", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=30)
 
 
 def write_review(store: ClientStore, doc: str, campaign: str | None = None) -> None:
@@ -219,6 +264,7 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         settings = dataclasses.replace(Settings(), data_dir=root, treg_ledger_file=root / client / "treg_ledger.json")
         store = ClientStore(root, client)
         ok, note, pipe = True, "", None
+        checkpoint = Checkpoint(root, client, before, call).start()
         try:
             # The Claude key may be saved for this client only (ANTHROPIC_API_KEY_<CLIENT>).
             os.environ["ANTHROPIC_API_KEY"] = _SHARED_CLAUDE_KEY
@@ -228,9 +274,8 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the page
             ok, note = False, explain(exc)
             log.error("Job %s failed:\n%s", job["id"], traceback.format_exc())
-        files = changed_files(root, client, before)
-        if files:
-            call("push", client=client, files=files)
+        checkpoint.stop()
+        checkpoint.flush()
         treg = _treg_spend(pipe)
         if treg > 0:
             try:

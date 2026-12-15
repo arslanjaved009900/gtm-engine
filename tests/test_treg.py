@@ -153,3 +153,17 @@ def test_treg_fills_apollo_misses_and_skips_reverification(store, settings, tmp_
     assert r.waiting == 1
     assert verified_by_instantly == ["p@co1.com"]            # Treg's strict verdict was enough
     assert b.load()["leads"] == 1
+
+
+def test_stops_looking_up_emails_at_the_run_deadline(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return answer("ann@acme.com", cost=1_000)
+
+    t = treg(handler, budget(tmp_path))
+    t.stop_at = 0.0                                          # the run's time is already up
+    leads = [person(i, f"acme{i}.com") for i in range(3)]
+    r = t.enrich(leads, max_credits=100)
+    assert calls == [] and r.skipped == {lead.key for lead in leads}   # left for the next run
