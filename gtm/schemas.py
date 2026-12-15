@@ -308,6 +308,11 @@ class PlannedCampaign(BaseModel):
     why_now: str
     expected_signal: str = Field(description="The result that would make us scale or kill this bet.")
     risks: list[str]
+    campaign_type: Literal["trigger", "lookalike", "evergreen", "lead_pool"] = Field(
+        description="trigger: a detectable event; lookalike: like an existing win; evergreen: a persona with a "
+                    "standing pain; lead_pool: re-targets one of the lead_pools, with no new search.")
+    from_pool: str = Field(description="The pool_id this campaign uses when campaign_type is lead_pool; "
+                                       "otherwise an empty string.")
 
 
 class CampaignPlan(BaseModel):

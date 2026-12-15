@@ -1,0 +1,136 @@
+import json
+
+from conftest import FakeLLM
+from test_autopilot import OK, SLUG, _live, cfg, client, make_pipe, planned  # noqa: F401 - fixtures
+from test_phase2 import person
+
+from gtm.autopilot import Autopilot, CampaignState
+from gtm.leadpool import funnel, lead_pools, reason_group, seed_from_pool
+from gtm.leads import LeadStore
+from gtm.schemas import CampaignPlan
+
+
+def rejected(i, reason, title="VP Sales", email=""):
+    lead = person(i, f"co{i}.com", title=title)
+    lead.fit_score = 30
+    if email:
+        lead.email, lead.verification = email, "verified"
+    lead.reject(reason)
+    return lead
+
+
+def write(client, name, leads):
+    folder = client.dir / "campaigns" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "brief.yaml").write_text(json.dumps({"name": name, "goal": "g", "offer_or_lead_magnet": "o"}))
+    LeadStore(folder).save(leads)
+    return folder
+
+
+def test_reason_groups():
+    assert reason_group("fit score 40 < 70") == "below the fit bar"
+    assert reason_group("disqualified: Pure distributor.") == "pure distributor"
+    assert reason_group("research: no recent news") == "ruled out by research"
+
+
+def test_pools_group_reusable_rejects_and_skip_dead_ones(client):
+    leads = [rejected(i, "fit score 40 < 70", email=f"p{i}@co{i}.com" if i % 2 else "") for i in range(12)]
+    leads += [rejected(100 + i, "disqualified: pure distributor", title="Owner") for i in range(10)]
+    leads += [rejected(200 + i, "disqualified: direct competitor") for i in range(15)]       # never reused
+    leads += [rejected(300 + i, "email invalid") for i in range(15)]                         # never reused
+    leads += [rejected(400 + i, "disqualified: too small") for i in range(3)]                # too few
+    write(client, "wholesale", leads)
+    pools = lead_pools(client.dir)
+    assert [(p["left_out_because"], p["people"]) for p in pools] == [("below the fit bar", 12),
+                                                                     ("pure distributor", 10)]
+    assert pools[0]["with_verified_email"] == 6 and pools[0]["top_titles"] == ["VP Sales (12)"]
+
+
+def test_seeding_moves_people_once(client):
+    leads = [rejected(i, "fit score 40 < 70", email=f"p{i}@co{i}.com" if i % 2 else "") for i in range(12)]
+    write(client, "wholesale", leads)
+    pid = lead_pools(client.dir)[0]["pool_id"]
+    write(client, "sales-leaders", [])
+    assert seed_from_pool(client.dir, pid, "sales-leaders") == 12
+    new = LeadStore(client.dir / "campaigns" / "sales-leaders")
+    assert new.counts() == {"verified": 6, "found": 6}
+    assert all(lead.fit_score is None and not lead.reject_reason for lead in new.load())
+    assert new.state()["exhausted"] is True and new.state()["from_pool"] == pid
+    assert lead_pools(client.dir) == []                         # source rows are marked moved
+    assert seed_from_pool(client.dir, pid, "sales-leaders") == 0
+
+
+def test_strategist_sees_funnel_and_pools_and_plans_from_a_pool(client, settings):
+    leads = [rejected(i, "fit score 40 < 70", email=f"p{i}@co{i}.com") for i in range(30)]
+    write(client, "wholesale", leads)
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg(max_active_campaigns=1))
+    ap.state["campaigns"]["wholesale"] = {"retired": True, "stop_reason": "low yield"}
+    pid = lead_pools(client.dir)[0]["pool_id"]
+    llm = FakeLLM({"CampaignPlan": [CampaignPlan(campaigns=[planned("Sales leaders", "lead_pool", pid)],
+                                                 skipped_ideas=[])]})
+    ap.pipe.llm = llm
+    ap.plan()
+    prompt = llm.calls[0][1]
+    assert "<lead_pools>" in prompt and pid in prompt and 'fit_rate:' in prompt and "low yield" in prompt
+    assert "<lead_source>" in prompt
+    brief = json.loads((client.dir / "campaigns" / "sales-leaders" / "brief.yaml").read_text())
+    assert brief["campaign_type"] == "lead_pool" and brief["from_pool"] == pid
+    assert LeadStore(client.dir / "campaigns" / "sales-leaders").counts() == {"verified": 30}
+    assert "30 people from a lead pool" in ap.report.actions[0]
+
+
+def test_unknown_pool_id_is_ignored(client, settings):
+    llm = FakeLLM({"CampaignPlan": [CampaignPlan(campaigns=[planned("Ghost pool", "lead_pool", "nope-123456")],
+                                                 skipped_ideas=[])]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    ap.plan()
+    brief = json.loads((client.dir / "campaigns" / "ghost-pool" / "brief.yaml").read_text())
+    assert brief["from_pool"] == "" and LeadStore(client.dir / "campaigns" / "ghost-pool").load() == []
+
+
+def _approved(client, campaign_icp, name):
+    from conftest import make_critique, make_sequence
+    client.save("campaign_icp", campaign_icp, campaign=name)
+    client.approve("campaign_icp", by="lead", campaign=name)
+    seq = make_sequence()
+    client.save("sequence", seq, campaign=name)
+    client.save("critique", make_critique(seq), campaign=name)
+    client.approve("sequence", by="lead", campaign=name)
+
+
+def test_low_yield_retires_and_frees_the_slot(client, settings, campaign_icp):
+    write(client, "wholesale", [rejected(i, "fit score 40 < 70") for i in range(125)])
+    _approved(client, campaign_icp, "wholesale")
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg(max_active_campaigns=1))
+    ap._put("wholesale", CampaignState(stage="building_list"))
+    assert ap.active() == ["wholesale"]
+    ap.advance("wholesale")
+    cs = ap._campaign("wholesale")
+    assert cs.retired and cs.stop_reason.startswith("low yield: 0 of 125")
+    assert ap.active() == [] and any("stopped early" in x for x in ap.state["learnings"])
+    assert funnel(client.dir / "campaigns" / "wholesale")["fit_rate"] == 0
+
+
+def test_no_progress_for_three_runs_stops(client, settings, campaign_icp):
+    from gtm.listbuilder import ListReport
+    write(client, "slow", [])
+    _approved(client, campaign_icp, "slow")
+    for run in range(3):
+        ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
+        ap.pipe.build_list = lambda name, limit: ListReport()      # searches, adds no one, spends nothing
+        ap.advance("slow")
+        assert ap._campaign("slow").runs_no_progress == (run + 1) % 3 or run == 2
+    cs = ap._campaign("slow")
+    assert cs.retired and cs.stop_reason.startswith("no progress for 3 runs")
+
+
+def test_a_complete_live_list_frees_its_slot_but_keeps_sending(client, settings, campaign_icp):
+    _live(client, settings, campaign_icp)
+    from gtm.leads import LeadStore as LS
+    LS(client.dir / "campaigns" / SLUG).save_state({"exhausted": True})
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
+    ap.advance(SLUG)
+    cs = ap._campaign(SLUG)
+    assert cs.list_done and not cs.retired and cs.stage == "live"
+    assert cs.stop_reason.startswith("list complete: 1 people uploaded")
+    assert ap.active() == [] and [n for n, _ in ap.live_campaigns()] == [SLUG]   # replies still handled
