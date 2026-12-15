@@ -286,7 +286,8 @@ def test_launch_creates_paused_campaign_once_with_capped_limit(store, settings):
     assert payload["email_list"] == ["dana@getnorthwind.com"]
     assert payload["open_tracking"] is False and payload["link_tracking"] is False
     steps = payload["sequences"][0]["steps"]
-    assert steps[0]["delay"] == 0 and steps[1]["delay"] == 3
+    # Instantly waits `delay` days AFTER a step: email 2 (day_offset 3) goes 3 days after email 1.
+    assert steps[0]["delay"] == 3 and steps[1]["delay"] == 0
     assert "{{firstName}}" in steps[0]["variants"][0]["body"]
     assert "{{personal_line}}" in steps[0]["variants"][0]["body"]
     assert steps[0]["variants"][0]["body"].startswith("<div>Hi {{firstName}},</div><div><br></div>")

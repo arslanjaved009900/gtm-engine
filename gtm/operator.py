@@ -42,11 +42,15 @@ def build_sequences(seq: Sequence) -> list[dict]:
     if len(lengths) != 1:
         raise LaunchError("All variants must have the same number of steps to run as A/B in one campaign.")
     steps = []
-    for i in range(lengths.pop()):
+    n = lengths.pop()
+    for i in range(n):
         variant_steps = [v.steps[i] for v in seq.variants]
         steps.append({
             "type": "email",
-            "delay": variant_steps[0].day_offset if i else 0,
+            # Instantly's `delay` is the wait AFTER this step before the next one; our day_offset is
+            # the wait BEFORE a step. Step i therefore carries step i+1's offset; the last carries 0.
+            # (Putting it on the step itself sent email 2 right after email 1.)
+            "delay": seq.variants[0].steps[i + 1].day_offset if i + 1 < n else 0,
             "variants": [{"subject": to_instantly_text(s.subject), "body": to_html(s.body)}
                          for s in variant_steps],
         })
