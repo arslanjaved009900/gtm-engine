@@ -20,7 +20,7 @@ A Python engine (`gtm/`) that takes a client from an intake form to a live cold-
 - Settings tested in a real browser: save key ✓, malformed key rejected ✓, Treg rule saved and reloaded ✓, remove key ✓, password lock (401 without password) ✓, no console errors.
 
 ## Findings (most important first)
-1. **The Guardian isn't scheduled.** The README says to run `gtm guard` hourly, but no workflow does it. Once a campaign is live, nothing automatically throttles or pauses on bounces unless someone runs it. Add a cron workflow, or add `guard` to the job runner.
+1. **The Guardian isn't scheduled.** *(Fixed 15 Dec: `.github/workflows/guard.yml` runs it hourly for the clients in the `GTM_GUARD_CLIENTS` repository variable.)* The README says to run `gtm guard` hourly, but no workflow does it. Once a campaign is live, nothing automatically throttles or pauses on bounces unless someone runs it. Add a cron workflow, or add `guard` to the job runner.
 2. **Phase 2 isn't wired to the page or the job runner.** build-list, qualify, research and launch only run from a local CLI with local `data/`. If they move to `gtm/jobs.py` as is, `treg_ledger.json` and the list state would sit in a temporary folder and be lost. The ledger lives outside the client folder, and only the client folder is pushed back.
 3. **Vendor API paths are unverified** (README note). Run `gtm doctor <client>` with real keys before the pilot.
 4. **The home page "required keys" check counts per-client keys as global.** A Claude key saved only for `northwind` makes the home page say Claude is set, but other clients would fail. This is fine for Instantly, which is per client, but misleading for Claude and Apollo.

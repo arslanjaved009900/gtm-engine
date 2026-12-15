@@ -99,8 +99,10 @@ gtm leads northwind cfos-hiring-controllers --out leads.csv     # optional spot 
 gtm research northwind cfos-hiring-controllers                  # needs the sequence approved (G2)
 gtm launch northwind cfos-hiring-controllers                    # creates the Instantly campaign, paused
 gtm launch northwind cfos-hiring-controllers --activate         # after a look in Instantly: start sending
-gtm guard northwind cfos-hiring-controllers                     # schedule hourly while the campaign runs
+gtm guard northwind cfos-hiring-controllers                     # one check by hand (the hourly workflow below does it for you)
 ```
+
+**Hourly bounce check.** The `Bounce check` workflow (`.github/workflows/guard.yml`, `gtm/guard_jobs.py`) runs the Guardian every hour on each launched, unpaused campaign of the clients listed in the `GTM_GUARD_CLIENTS` repository variable (Settings → Secrets and variables → Actions → Variables, comma-separated, e.g. `yurocket-b2b,northwind`). It reads and saves the campaign files on the GTM Engine page, so it only sees campaigns whose `launch.json` is stored there. A pause or slowdown shows as a warning on the run; a failed check fails the run, and GitHub emails the repository owner. Like every workflow that loads keys from the page, it only works from the `main` branch.
 
 Every step is safe to re-run. `build-list` continues from the next search page and stops at the brief's credit cap. `launch` never creates a second campaign; it only uploads leads not yet uploaded. To ship new copy, approve a new sequence and launch it as a new campaign.
 
@@ -180,4 +182,4 @@ Account leads approve 80% of generated strategy and copy with only light edits. 
 
 ## Phase 2 exit criterion
 
-One pilot campaign live end to end, with a bounce rate under 2% and no human list work. Run `gtm guard` hourly and read the bounce rate from its output or from the `guardian.check` events.
+One pilot campaign live end to end, with a bounce rate under 2% and no human list work. The `Bounce check` workflow runs the Guardian hourly; read the bounce rate from its output or from the `guardian.check` events.
