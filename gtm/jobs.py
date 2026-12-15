@@ -21,6 +21,7 @@ import traceback
 from pathlib import Path
 from typing import Callable
 
+from gtm import activity
 from gtm.config import Settings, secret
 from gtm.store import ClientStore, GateError
 
@@ -70,7 +71,7 @@ def changed_files(root: Path, client: str, before: dict[str, str]) -> list[dict]
     return out
 
 
-CHECKPOINT_SECONDS = 120
+CHECKPOINT_SECONDS = 45
 
 
 class Checkpoint:
@@ -264,6 +265,7 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         settings = dataclasses.replace(Settings(), data_dir=root, treg_ledger_file=root / client / "treg_ledger.json")
         store = ClientStore(root, client)
         ok, note, pipe = True, "", None
+        activity.bind(root / client / "autopilot" / "activity.json", job["id"], job["command"], job.get("campaign"))
         checkpoint = Checkpoint(root, client, before, call).start()
         try:
             # The Claude key may be saved for this client only (ANTHROPIC_API_KEY_<CLIENT>).
@@ -274,6 +276,7 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the page
             ok, note = False, explain(exc)
             log.error("Job %s failed:\n%s", job["id"], traceback.format_exc())
+        activity.finish(ok, note)
         checkpoint.stop()
         checkpoint.flush()
         treg = _treg_spend(pipe)

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from gtm import activity
 from gtm.agents.copywriter import write_sequence
 from gtm.agents.critic import Verdict, critique_sequence, judge
 from gtm.agents.icp import build_campaign_icp, build_general_icp
@@ -109,6 +110,7 @@ class Pipeline:
         return self.store.save("general_icp", icp)
 
     def campaign_icp(self, campaign: str, feedback: str = "") -> int:
+        activity.step("icp", "Writing the campaign target", campaign)
         self.store.require_approved("brain", gate="G1")
         self.store.require_approved("general_icp", gate="G1")
         brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
@@ -117,6 +119,7 @@ class Pipeline:
         return self.store.save("campaign_icp", icp, campaign=campaign)
 
     def write_copy(self, campaign: str, feedback: str = "") -> CopyResult:
+        activity.step("copywriter", "Writing and checking the emails", campaign)
         self.store.require_approved("brain", gate="G1")
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         brain = self.store.load("brain", BusinessBrain)
@@ -164,6 +167,7 @@ class Pipeline:
 
     def build_list(self, campaign: str, limit: int) -> ListReport:
         """List Builder: search, suppress, dedupe, enrich (waterfall), verify."""
+        activity.step("list_builder", "Building the lead list", campaign)
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
         brief = self._brief(campaign)
@@ -195,7 +199,9 @@ class Pipeline:
         todo = [lead for lead in leads if lead.status == "verified"]
         report = QualifyReport()
         size = self.settings.qualify_batch_size
+        activity.step("qualifier", "Scoring leads against the target", campaign, total=len(todo), unit="leads")
         for i in range(0, len(todo), size):
+            activity.progress(i)
             batch = todo[i:i + size]
             by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch)}
             for lead in batch:
@@ -233,7 +239,11 @@ class Pipeline:
         notes_dir = ls.dir / "research"
         notes_dir.mkdir(parents=True, exist_ok=True)
         report = ResearchReport()
-        for domain, group in list(by_domain.items())[:max_accounts]:
+        accounts = list(by_domain.items())[:max_accounts]
+        activity.step("researcher", "Researching companies and writing first lines", campaign,
+                      total=len(accounts), unit="companies")
+        for n, (domain, group) in enumerate(accounts):
+            activity.progress(n)
             notes_path = notes_dir / f"{domain}.md"
             if notes_path.exists():
                 notes = notes_path.read_text()
@@ -259,6 +269,7 @@ class Pipeline:
 
     def launch(self, campaign: str, activate: bool = False) -> LaunchResult:
         """Campaign Operator: create (paused), upload leads, and activate only if asked and safe."""
+        activity.step("operator", "Setting up the campaign in Instantly", campaign)
         self.store.require_approved("sequence", campaign, gate="G2")
         p = self._need_providers()
         brain = self.store.load("brain", BusinessBrain)

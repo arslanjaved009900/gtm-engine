@@ -32,6 +32,7 @@ from typing import Callable
 
 import httpx2 as httpx
 
+from gtm import activity
 from gtm.leads import Lead, now
 from gtm.providers.base import EnrichResult, ProviderError
 
@@ -105,7 +106,8 @@ class TregClient:
         hdrs = {**self.headers, "X-Treg-Route-Max-Cost": f"{max_cost_micro / MICRO:.6f}", **(headers or {})}
         for attempt in range(self.retries + 1):
             try:
-                r = self.http.post(f"{BASE_URL}/call/{endpoint}", headers=hdrs, json=body)
+                with activity.waiting("Treg", endpoint):
+                    r = self.http.post(f"{BASE_URL}/call/{endpoint}", headers=hdrs, json=body)
             except httpx.TransportError as e:
                 if attempt == self.retries:
                     raise ProviderError(f"Treg {endpoint}: {e}") from e
@@ -165,7 +167,9 @@ class TregEnricher:
     def enrich(self, leads: list[Lead], max_credits: int) -> EnrichResult:
         result = EnrichResult()
         stopped = ""
-        for lead in leads:
+        activity.step("list_builder", "Looking up work emails (Treg)", total=len(leads), unit="leads")
+        for i, lead in enumerate(leads):
+            activity.progress(i)
             body = find_body(lead)
             if body is None:
                 continue                                    # nothing to look up with: a true miss
