@@ -81,12 +81,15 @@ class Settings:
            "account_research": "claude-sonnet-5-5",    # web research per company
            "Critique": "claude-sonnet-5-5",            # copy critic: checks against a rubric
            "Review": "claude-sonnet-5-5",              # autopilot reviewer; code checks still gate
-           "ReplyDecisions": "claude-sonnet-5-5"},     # reply sorting and drafts
+           "ReplyDecisions": "claude-sonnet-5-5",      # reply sorting and drafts
+           "ChatRoute": "claude-haiku-5-5",            # which agent a team chat message is for
+           "ChatAnswer": "claude-sonnet-5-5"},         # an agent answering the team's question
         **json.loads(_env("GTM_MODEL_ROUTES", "{}"))})
     # Effort for routed tasks (overrides the agent's effort when the task is routed).
     model_efforts: dict[str, str] = field(default_factory=lambda: {
         "Assessments": "low", "Personalization": "medium", "account_research": "low",
-        "Critique": "medium", "Review": "medium", "ReplyDecisions": "medium"})
+        "Critique": "medium", "Review": "medium", "ReplyDecisions": "medium",
+        "ChatRoute": "low", "ChatAnswer": "low"})
     max_revision_rounds: int = 2
     min_average_score: float = 4.0
     caps: Caps = field(default_factory=_caps)

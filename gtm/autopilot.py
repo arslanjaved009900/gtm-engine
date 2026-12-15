@@ -125,6 +125,8 @@ class CampaignState:
     runs_no_progress: int = 0             # runs in a row in which no lead moved toward an upload
     scouted: bool = False                 # the segment check ran (or was not needed)
     scout: str = ""                       # what the segment check found
+    pending_target: str = ""              # a person's chat instruction: rewrite the target with it
+    pending_copy: str = ""                # a person's chat instruction: (re)write the emails with it
 
 
 @dataclass
@@ -292,7 +294,7 @@ class Autopilot:
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.replies, self.guard, self.analyze, self.plan, self.advance_all, self.plan):
+            for step in (self.chat, self.replies, self.guard, self.analyze, self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:
@@ -305,6 +307,9 @@ class Autopilot:
                     self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
         except OutOfBudget as exc:
             self.report.waiting.append(f"the next run ({exc})")
+            if "limit" in str(exc) or "out of credit" in str(exc):
+                from gtm.chat import post
+                post(self.store, "autopilot", f"Paused: {exc}.", to="you", dedupe=True)
         finally:
             self._save()
         return self.report
@@ -327,6 +332,13 @@ class Autopilot:
         if "INSTANTLY_API_KEY" in self.missing or self.pipe.providers is None:
             return None
         return self.pipe.providers.sender
+
+    # ------------------------------------------------------------------ 0. team chat
+    def chat(self) -> None:
+        """New messages from the team: route them, act on them, answer them (see gtm/chat.py)."""
+        from gtm.chat import ChatDesk
+        activity.step("strategist", "Reading the team chat")
+        ChatDesk(self).run()
 
     # ------------------------------------------------------------------ 1. replies
     def replies(self) -> None:
@@ -522,10 +534,13 @@ class Autopilot:
                              "funnel": funnel(self.store.dir / "campaigns" / n)})
         pools = lead_pools(self.store.dir)
         source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
+        said = self.state.get("chat_guidance", [])
+        guidance = self.cfg.guidance + ("\nFrom the team chat (newest last):\n" + "\n".join(f"- {g}" for g in said)
+                                        if said else "")
         plan = plan_campaigns(self.pipe.llm, self.pipe.settings, self.store.load("brain", BusinessBrain),
                               self.store.load("general_icp", GeneralICP), existing=existing,
                               learnings=self.state.get("learnings", []), how_many=open_slots,
-                              guidance=self.cfg.guidance, lead_pools=pools, lead_source=source)
+                              guidance=guidance.strip(), lead_pools=pools, lead_source=source)
         pool_ids = {p["pool_id"] for p in pools}
         self._archive("plans", plan)
         taken = set(self.campaigns())
@@ -602,6 +617,11 @@ class Autopilot:
         self._put(name, cs)
         if cs.waiting_for:
             self.report.waiting.append(f"{name}: {cs.waiting_for}")
+            if cs.waiting_for.startswith("a person"):
+                from gtm.chat import post
+                title = (self.store.read_brief(name) or {}).get("name", name)
+                post(self.store, "reviewer", f"{title} is waiting for you: {cs.waiting_for[len('a person'):].strip(' :')}.",
+                     to="you", campaign=name, dedupe=True)
 
     def _wait(self, cs: CampaignState, reason: str) -> None:
         cs.waiting_for = reason
@@ -628,6 +648,12 @@ class Autopilot:
         self.state["learnings"] = [*self.state.get("learnings", []), f"{name} stopped early: {reason}"][-30:]
         self.report.actions.append(f"{name}: stopped ({reason})")
         self._emit("campaign.stopped", name, reason=reason, uploaded=uploaded)
+        from gtm.chat import post
+        who = ("qualifier" if reason.startswith("segment check") else "researcher" if reason.startswith("research")
+               else "guardian" if "spend" in reason or "cost" in reason else "analyst")
+        title = (self.store.read_brief(name) or {}).get("name", name)
+        post(self.store, who, f"Stopped adding people to {title}: {reason}. Please plan around it.",
+             to="strategist", campaign=name, dedupe=True)
 
     def _next_step(self, name: str, cs: CampaignState):
         s, cfg = self.store, self.cfg
@@ -636,6 +662,12 @@ class Autopilot:
             v = self.pipe.campaign_icp(name)
             cs.stage = "target_written"
             self.report.actions.append(f"{name}: campaign target v{v} written")
+            return True
+        if cs.pending_target:                      # a person asked for a change in the team chat
+            words, cs.pending_target = cs.pending_target, ""
+            v = self.pipe.campaign_icp(name, feedback=f"From the team: {words}")
+            cs.redos.pop("campaign_icp", None)
+            self.report.actions.append(f"{name}: campaign target rewritten as v{v} from the team chat")
             return True
         if not s.is_approved("campaign_icp", name):
             return self._gate(name, cs, "campaign_icp")
@@ -658,9 +690,16 @@ class Autopilot:
         # --- emails (G2): written once enough people fit, so no copy is paid for an empty segment
         ready = counts.get("researched", 0) + counts.get("uploaded", 0) + \
             (0 if cs.stop_reason else counts.get("qualified", 0))
+        if cs.pending_copy and s.versions("sequence", name):    # a person asked for a change in the team chat
+            words, cs.pending_copy = cs.pending_copy, ""
+            r = self.pipe.write_copy(name, feedback=f"From the team: {words}")
+            cs.redos.pop("sequence", None)
+            self.report.actions.append(f"{name}: emails rewritten as v{r.sequence_version} from the team chat")
+            return True
         if not s.versions("sequence", name):
             if ready >= MIN_READY_FOR_COPY or (ready and not can_grow):
-                r = self.pipe.write_copy(name)
+                words, cs.pending_copy = cs.pending_copy, ""
+                r = self.pipe.write_copy(name, feedback=f"From the team: {words}" if words else "")
                 cs.stage = "emails_written"
                 self.report.actions.append(f"{name}: emails v{r.sequence_version} written for {ready} people "
                                            f"who fit ({'passed' if r.verdict.passed else 'did not pass'} "
