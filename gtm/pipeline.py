@@ -26,8 +26,8 @@ from gtm.events import EventLog, JsonlEventLog
 from gtm.guardian import Decision, GuardianState, monitor, preflight
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
-from gtm.operator import (LaunchError, LaunchRecord, build_campaign, lead_payload, ready_leads,
-                          sender_first_name)
+from gtm.operator import (LaunchError, LaunchRecord, build_campaign, campaign_daily_limit, lead_payload,
+                          ready_leads, sender_first_name)
 from gtm.providers.base import Enricher, PeopleSource, Sender, Verifier
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, GeneralICP, Sequence
 from gtm.store import ClientStore
@@ -288,7 +288,7 @@ class Pipeline:
                                      seq=seq, brief=brief, senders=decision.senders,
                                      daily_limit=decision.daily_limit)
             rec = {"campaign_id": p.sender.create_campaign(payload), "sequence_version": seq_version,
-                   "status": "paused", "daily_limit": decision.daily_limit}
+                   "status": "paused", "daily_limit": decision.daily_limit, "senders": decision.senders}
             record.save(rec)
             created = True
             self._emit("campaign.created", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
@@ -336,7 +336,8 @@ class Pipeline:
                    daily_limit=decision.daily_limit, reasons=decision.reasons, sent=stats.sent,
                    bounced=stats.bounced, complaints=stats.complaints)
         if apply and decision.action == "throttle" and decision.daily_limit < rec.get("daily_limit", base):
-            p.sender.set_daily_limit(rec["campaign_id"], decision.daily_limit)
+            p.sender.set_daily_limit(rec["campaign_id"],
+                                     campaign_daily_limit(decision.daily_limit, rec.get("senders") or brief.sender_emails))
             rec = {**rec, "daily_limit": decision.daily_limit}
             LaunchRecord(ls.dir).save(rec)
             self._emit("campaign.throttled", campaign, "deliverability_guardian", campaign_id=rec["campaign_id"],

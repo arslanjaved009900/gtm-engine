@@ -24,7 +24,7 @@ Never write "just following up", "bumping this", "circling back", "hope this fin
 ## Formatting
 
 - Placeholders use double braces: `{{first_name}}`, `{{company_name}}`, `{{personal_line}}`. Every custom placeholder must be listed in `personalization_variables` with an example and a safe fallback.
-- No signature block in the body; the sending tool adds it. Do sign off with the sender's first name.
+- No signature block in the body; the sending tool adds it. Sign off with `{{sender_first_name}}`, never a typed name: it becomes the first name of the inbox that sends the email.
 - No markdown, bullets or bold. Plain text with line breaks.
 
 ## When revising
