@@ -63,18 +63,53 @@ def campaign_daily_limit(per_inbox: int, senders: list[str]) -> int:
     return per_inbox * max(1, len(senders))
 
 
+UK_EUROPE = {"united kingdom", "uk", "great britain", "england", "scotland", "wales", "northern ireland",
+             "ireland", "germany", "france", "netherlands", "spain", "italy", "sweden", "denmark", "norway",
+             "belgium", "switzerland", "austria", "portugal", "finland", "poland", "europe"}
+UK_TZ = "Europe/Isle_of_Man"     # Instantly's list has no Europe/London; the Isle of Man keeps UK time
+SETTINGS_VERSION = 1             # raise when sending_settings changes, to re-apply it to live campaigns
+
+
+def schedule_for(brief: CampaignBrief) -> tuple[str, str, str]:
+    """(timezone, from, to). A brief left on the default US window gets hours that suit its regions:
+    UK/Europe only -> 09:00-17:00 UK time; US and UK together -> 09:00-12:00 US Eastern, which is
+    14:00-17:00 in the UK. An explicitly chosen window is kept."""
+    start, end = (x.strip() for x in brief.sending_window.split("-"))
+    default = brief.sending_timezone == "America/Detroit" and (start, end) == ("09:00", "17:00")
+    regions = {r.strip().lower() for r in brief.regions}
+    europe = bool(regions & UK_EUROPE)
+    other = bool(regions - UK_EUROPE)
+    if default and europe and not other:
+        return UK_TZ, "09:00", "17:00"
+    if default and europe and other:
+        return "America/Detroit", "09:00", "12:00"
+    return brief.sending_timezone, start, end
+
+
+# One-click List-Unsubscribe header. Sent in its own update after launch, never in the create call:
+# if Instantly ever rejects the field, the launch still goes through.
+UNSUBSCRIBE_HEADER = {"insert_unsubscribe_header": True}
+
+
+def sending_settings(brief: CampaignBrief) -> dict:
+    """Schedule settings, for a new campaign and (once per SETTINGS_VERSION) a live one."""
+    tz, start, end = schedule_for(brief)
+    return {
+        "campaign_schedule": {"schedules": [{
+            "name": "Business hours",
+            "timing": {"from": start, "to": end},
+            "days": {str(d): True for d in brief.sending_days},
+            "timezone": tz,
+        }]},
+    }
+
+
 def build_campaign(*, name: str, seq: Sequence, brief: CampaignBrief, senders: list[str],
                    daily_limit: int) -> dict:
     """daily_limit is per inbox (what the Guardian decides); the payload carries the campaign total."""
-    start, end = brief.sending_window.split("-")
     return {
         "name": name,
-        "campaign_schedule": {"schedules": [{
-            "name": "Business hours",
-            "timing": {"from": start.strip(), "to": end.strip()},
-            "days": {str(d): True for d in brief.sending_days},
-            "timezone": brief.sending_timezone,
-        }]},
+        **sending_settings(brief),
         "sequences": build_sequences(seq),
         "email_list": senders,
         "daily_limit": campaign_daily_limit(daily_limit, senders),
@@ -132,5 +167,9 @@ class LaunchRecord:
         self.path.write_text(json.dumps({**data, "updated_at": now()}, indent=2))
 
 
+PLACEHOLDERS = {"unknown", "tbd", "n/a", "na", "none", "-"}
+
+
 def sender_first_name(brain: BusinessBrain) -> str:
-    return brain.sender_persona.name.split()[0] if brain.sender_persona.name else ""
+    name = (brain.sender_persona.name or "").strip()
+    return "" if not name or name.lower() in PLACEHOLDERS else name.split()[0]

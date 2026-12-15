@@ -84,7 +84,7 @@ class FakeCompanies:
     def describe(self, leads):
         self.calls.append([lead.key for lead in leads])
         for lead in leads:
-            lead.company_info = {**lead.company_info, "employees": "50"}
+            lead.company_info = {**lead.company_info, "employees": "250"}   # inside the 201-500 target
         return len(leads)
 
 

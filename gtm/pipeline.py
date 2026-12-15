@@ -25,6 +25,7 @@ from gtm.agents.qualifier import assess, score
 from gtm.agents.researcher import NOTHING_FOUND, apply_values, personalize, research_account
 from gtm.events import EventLog, JsonlEventLog
 from gtm.guardian import Decision, GuardianState, monitor, preflight
+from gtm.gates import gate
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
 from gtm.operator import (LaunchError, LaunchRecord, build_campaign, campaign_daily_limit, lead_payload,
@@ -195,6 +196,20 @@ class Pipeline:
             if getattr(p, "companies", None) is not None else None)
         return builder.run(icp.search_filters, brief, limit)
 
+    def _gate(self, leads: list[Lead], icp: CampaignICP, report: "QualifyReport | None") -> list[Lead]:
+        """Leave out, before any paid step, the leads the data already rules out (size, trigger)."""
+        kept = []
+        for lead in leads:
+            if reason := gate(lead, icp):
+                lead.reject(reason)
+                if report is not None:
+                    report.rejected += 1
+            else:
+                kept.append(lead)
+        if len(kept) < len(leads):
+            activity.note(f"{len(leads) - len(kept)} leads left out by the size or trigger check, at no cost")
+        return kept
+
     def _judge(self, lead: Lead, a, icp: CampaignICP, brief: CampaignBrief, report: "QualifyReport") -> bool:
         """Apply one assessment: score it, reject below the bar or on a disqualifier. True if it fits."""
         report.assessed += 1
@@ -213,8 +228,9 @@ class Pipeline:
     def _prequalify(self, campaign: str, icp: CampaignICP, brief: CampaignBrief, leads: list[Lead]) -> QualifyReport:
         """Score leads on company facts BEFORE paying for their emails: only fits get looked up.
         A lead that passes keeps its fit_score and skips the second scoring after verification."""
-        todo = [lead for lead in leads if lead.status == "found" and lead.fit_score is None]
         report = QualifyReport()
+        todo = self._gate([lead for lead in leads if lead.status == "found" and lead.fit_score is None],
+                          icp, report)
         size = self.settings.qualify_batch_size
         activity.step("qualifier", "Scoring leads before looking up emails", campaign, total=len(todo), unit="leads")
         for i in range(0, len(todo), size):
@@ -250,6 +266,8 @@ class Pipeline:
         if todo and companies is not None:        # facts to score on (cached companies cost nothing)
             companies.describe(todo)
             ls.save(leads)
+        todo = self._gate(todo, icp, report)
+        ls.save(leads)
         size = self.settings.qualify_batch_size
         activity.step("qualifier", "Scoring leads against the target", campaign, total=len(todo), unit="leads")
         for i in range(0, len(todo), size):
@@ -276,9 +294,9 @@ class Pipeline:
         ls = self.lead_store(campaign)
         leads = ls.load()
         by_domain: dict[str, list[Lead]] = {}
-        for lead in leads:
-            if lead.status == "qualified":
-                by_domain.setdefault(lead.company_domain, []).append(lead)
+        for lead in self._gate([lead for lead in leads if lead.status == "qualified"], icp, None):
+            by_domain.setdefault(lead.company_domain, []).append(lead)
+        ls.save(leads)
         notes_dir = ls.dir / "research"
         notes_dir.mkdir(parents=True, exist_ok=True)
         report = ResearchReport()
@@ -359,8 +377,8 @@ class Pipeline:
         first = sender_first_name(brain)
         uploaded = 0
         if ready:
-            totals = p.sender.add_leads(rec["campaign_id"], [lead_payload(lead, first, brain.company_name)
-                                                             for lead in ready])
+            company = brief.sender_company or brain.company_name
+            totals = p.sender.add_leads(rec["campaign_id"], [lead_payload(lead, first, company) for lead in ready])
             for lead in ready:
                 lead.move("uploaded")
             uploaded = len(ready)

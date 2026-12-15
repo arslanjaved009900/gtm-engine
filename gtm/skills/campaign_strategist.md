@@ -26,7 +26,7 @@ You receive the approved business brain, the approved general ICP, the campaigns
 - `goal`: a measurable target, e.g. "8 positive replies from 400 contacted in 21 days".
 - `offer_or_lead_magnet`: what we offer this persona, in words the brain supports.
 - `segment_hint`: the exact slice: industry, size, region, persona, trigger.
-- `regions`: plain country names, only ones the client serves.
+- `regions`: plain country names, only ones the client serves. Keep the United States and the UK or Europe in separate campaigns: one campaign sends in one time zone, so a mixed campaign reaches one side outside office hours.
 - `target_contacts_per_month`: realistic for a new campaign; 200-600 for a test.
 - `notes`: the hypothesis, the angle to lead with, and the proof ids that back it.
 - `priority`: 1 is the campaign to launch first.
