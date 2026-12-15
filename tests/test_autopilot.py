@@ -123,7 +123,8 @@ def test_no_people_source_waits_instead_of_failing(client, settings, campaign_ic
     r = Autopilot(pipe, cfg(), missing_keys=["APOLLO_API_KEY"]).run()
     assert r.errors == []
     assert "Apollo or Treg API key" in r.note()
-    assert client.is_approved("sequence", SLUG)
+    assert client.is_approved("campaign_icp", SLUG)
+    assert not client.versions("sequence", SLUG)       # no emails are written before the segment is checked
 
 
 def test_reviewer_rejections_redo_then_wait_for_a_person(client, settings, campaign_icp):

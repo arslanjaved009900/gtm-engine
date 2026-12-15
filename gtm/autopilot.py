@@ -53,6 +53,13 @@ FINISH_DAYS = 14          # a 3-4 step sequence finishes within two weeks of the
 LOW_YIELD_SCORED = 120    # people scored before a campaign can be stopped for low yield
 LOW_YIELD_RATE = 0.03     # under 3% of scored people fit: the search finds the wrong people
 NO_PROGRESS_RUNS = 3      # runs in a row with no lead moving toward an upload
+SCOUT_SAMPLE = 30         # people found and scored to check a new segment, before any email is written
+SCOUT_MIN_CHECKED = 10    # fewer scored than this in a search that ran out: the segment is too small
+SCOUT_MIN_FIT_RATE = 0.10 # under 10% of the sample fit: look for another segment
+MAX_SCOUT_FAILS_PER_DAY = 3   # segments turned down in a day before the strategist waits for a person
+MIN_READY_FOR_COPY = 20   # people who fit before the emails are written (fewer if no more are coming)
+RESEARCH_STOP_SHARE = 0.5 # research ruling out over half the leads stops the campaign's research
+PER_LEAD_CHECK_FROM = 5.0 # US$ a campaign spends before its cost per uploaded lead is checked
 
 
 class AutopilotSettings(BaseModel):
@@ -70,6 +77,12 @@ class AutopilotSettings(BaseModel):
     min_reviewer_confidence: int = 3
     max_redos: int = 2
     max_usd_per_run: float = 5.0
+    # Spending limits for AI and lead data (Claude plus Treg). Hitting one pauses the work it covers.
+    max_usd_per_day: float = Field(5.0, description="All campaigns together, per UTC day.")
+    max_usd_per_month: float = Field(60.0, description="All campaigns together, per calendar month.")
+    max_usd_per_campaign: float = Field(8.0, description="One campaign, from planning to its last upload.")
+    max_usd_per_lead: float = Field(0.5, description="One campaign's spend per uploaded lead, checked once "
+                                                     "it has spent $5.")
     max_minutes_per_run: float = 35.0
     guidance: str = Field("", description="Free text for the Campaign Strategist, e.g. focus or exclusions.")
     # Defaults written into every brief the strategist creates (Phase 2 fields).
@@ -110,6 +123,8 @@ class CampaignState:
     stop_reason: str = ""                 # why it stopped adding leads (low yield, no progress, list complete)
     list_done: bool = False               # its list is complete and live: it no longer holds a slot
     runs_no_progress: int = 0             # runs in a row in which no lead moved toward an upload
+    scouted: bool = False                 # the segment check ran (or was not needed)
+    scout: str = ""                       # what the segment check found
 
 
 @dataclass
@@ -163,6 +178,7 @@ class Autopilot:
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._book_run()
         self.state["last_run"] = now()
         self.state["last_report"] = {"actions": self.report.actions, "waiting": list(dict.fromkeys(self.report.waiting)),
                                      "errors": self.report.errors}
@@ -186,10 +202,74 @@ class Autopilot:
     def _emit(self, type: str, campaign: str | None = None, **data) -> None:
         self.pipe.events.emit(type, client=self.store.client, campaign=campaign, actor=ACTOR, data=data)
 
-    def _check_budget(self) -> None:
+    # ------------------------------------------------------------------ spending
+    def _run_cost(self) -> float:
+        """What this run has spent so far: Claude plus Treg (people search, company facts, emails)."""
+        cost = float(getattr(self.pipe.llm, "cost_usd", 0) or 0)
+        p = self.pipe.providers
+        if p is not None:
+            for part in [getattr(p, "source", None), getattr(p, "companies", None),
+                         *(getattr(p, "enrichers", None) or [])]:
+                micro = getattr(part, "spent_micro", 0)
+                if isinstance(micro, (int, float)):
+                    cost += micro / 1_000_000
+        return cost
+
+    def _ledger(self) -> dict:
+        led = self.state.setdefault("spend", {})
+        led.setdefault("days", {})
+        led.setdefault("campaigns", {})
+        return led
+
+    def spent_today(self) -> float:
+        today = datetime.now(timezone.utc).date().isoformat()
+        return self._ledger()["days"].get(today, 0.0) + self._run_cost()
+
+    def spent_this_month(self) -> float:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        days = self._ledger()["days"]
+        return sum(v for d, v in days.items() if d.startswith(month)) + self._run_cost()
+
+    def _book_run(self) -> None:
+        """Add this run's spend to today's total (once), and keep two months of days."""
+        if self.__dict__.get("_booked"):
+            return
+        self._booked = True
+        led, today = self._ledger(), datetime.now(timezone.utc).date().isoformat()
+        led["days"][today] = round(led["days"].get(today, 0.0) + self._run_cost(), 4)
+        led["days"] = dict(sorted(led["days"].items())[-62:])
+
+    def _campaign_spend(self, name: str, since: float) -> float:
+        return self._ledger()["campaigns"].get(name, 0.0) + self._run_cost() - since
+
+    def _over_campaign_budget(self, name: str, cs: CampaignState, since: float) -> bool:
+        """Stop a campaign that costs too much: over its own limit, or too much per uploaded lead."""
+        if cs.stop_reason or cs.retired:
+            return False
+        spent, cfg = self._campaign_spend(name, since), self.cfg
+        uploaded = LeadStore(self.store.dir / "campaigns" / name).counts().get("uploaded", 0)
+        if spent >= cfg.max_usd_per_campaign:
+            self._stop(name, cs, f"spending limit for one campaign (${cfg.max_usd_per_campaign:.2f}) reached "
+                                 f"with {uploaded} leads uploaded")
+            return True
+        if spent >= PER_LEAD_CHECK_FROM and spent / max(uploaded, 1) > cfg.max_usd_per_lead:
+            self._stop(name, cs, f"cost per uploaded lead (${spent / max(uploaded, 1):.2f}) is over the "
+                                 f"${cfg.max_usd_per_lead:.2f} limit")
+            return True
+        return False
+
+    def _check_budget(self, limits: bool = True) -> None:
+        """The run's own budget and time, then (with `limits`) the day's and month's spending limits.
+        Replies skip the spending limits: blocking an unsubscribe must never wait for tomorrow."""
         spent = float(getattr(self.pipe.llm, "cost_usd", 0) or 0)
         if spent >= self.cfg.max_usd_per_run:
             raise OutOfBudget(f"Claude budget for this run (${self.cfg.max_usd_per_run:.2f}) used")
+        if limits and self.spent_today() >= self.cfg.max_usd_per_day:
+            raise OutOfBudget(f"today's spending limit (${self.cfg.max_usd_per_day:.2f} for AI and lead data) "
+                              "reached; work continues after midnight UTC")
+        if limits and self.spent_this_month() >= self.cfg.max_usd_per_month:
+            raise OutOfBudget(f"this month's spending limit (${self.cfg.max_usd_per_month:.2f} for AI and "
+                              "lead data) reached; raise it on the GTM Engine page to continue")
         if (self.clock() - self.started) / 60 >= self.cfg.max_minutes_per_run:
             raise OutOfBudget(f"time limit for this run ({self.cfg.max_minutes_per_run:.0f} min) reached")
 
@@ -263,7 +343,7 @@ class Autopilot:
             new = [r for r in sender.list_replies(rec["campaign_id"])
                    if r["id"] and r["id"] not in seen and r["from"] not in own]
             for i in range(0, len(new), 15):
-                self._check_budget()
+                self._check_budget(limits=False)
                 batch = new[i:i + 15]
                 decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain,
                                            [{"reply_id": r["id"], "from": r["from"], "subject": r["subject"],
@@ -426,12 +506,19 @@ class Autopilot:
         open_slots = self.cfg.max_active_campaigns - len(self.active())
         if open_slots <= 0:
             return
+        today = datetime.now(timezone.utc).date().isoformat()
+        if self.state.get("scout_failures", []).count(today) >= MAX_SCOUT_FAILS_PER_DAY:
+            self.report.waiting.append(f"a person: {MAX_SCOUT_FAILS_PER_DAY} planned segments had too few people "
+                                       "who fit today; add guidance on the GTM Engine page, or the strategist "
+                                       "tries again tomorrow")
+            return
         self._check_budget()
         existing = []
         for n in self.campaigns():
             cs = self._campaign(n)
             existing.append({"name": n, "brief": self.store.read_brief(n), "stage": cs.stage,
                              "retired": cs.retired, "verdict": cs.verdict, "stop_reason": cs.stop_reason,
+                             "segment_check": cs.scout,
                              "funnel": funnel(self.store.dir / "campaigns" / n)})
         pools = lead_pools(self.store.dir)
         source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
@@ -489,15 +576,22 @@ class Autopilot:
         cs = self._campaign(name)
         cs.waiting_for = ""
         before = self._progress(name)
-        for _ in range(12):                        # bounded: each pass does at most one step
-            self._check_budget()
-            seen = len(self.report.actions)
-            step = self._next_step(name, cs)
-            for line in self.report.actions[seen:]:
-                activity.note(line)
-            self._put(name, cs)
-            if step is None:
-                break
+        since = self._run_cost()
+        try:
+            for _ in range(12):                    # bounded: each pass does at most one step
+                self._check_budget()
+                if self._over_campaign_budget(name, cs, since):
+                    break
+                seen = len(self.report.actions)
+                step = self._next_step(name, cs)
+                for line in self.report.actions[seen:]:
+                    activity.note(line)
+                self._put(name, cs)
+                if step is None:
+                    break
+        finally:
+            led = self._ledger()["campaigns"]
+            led[name] = round(led.get(name, 0.0) + self._run_cost() - since, 4)
         if "list stopped growing" in cs.waiting_for and self._progress(name) == before:
             cs.runs_no_progress += 1
             if cs.runs_no_progress >= NO_PROGRESS_RUNS:
@@ -521,10 +615,13 @@ class Autopilot:
         """Stop adding leads. With nothing uploaded the campaign retires; with uploads its sequence
         keeps running and it frees its slot. Either way the strategist sees why, and plans again."""
         cs.stop_reason, cs.waiting_for = reason, ""
-        uploaded = LeadStore(self.store.dir / "campaigns" / name).counts().get("uploaded", 0)
+        counts = LeadStore(self.store.dir / "campaigns" / name).counts()
+        uploaded = counts.get("uploaded", 0)
         if uploaded:
             cs.filled_at = cs.filled_at or now()
             cs.list_done = True
+        elif counts.get("researched") and self.store.is_approved("sequence", name):
+            pass                                   # researched leads still go out; then its list is done
         else:
             cs.retired = True
             cs.verdict = cs.verdict or f"stopped: {reason}"
@@ -542,42 +639,54 @@ class Autopilot:
             return True
         if not s.is_approved("campaign_icp", name):
             return self._gate(name, cs, "campaign_icp")
-        # --- emails (G2)
-        if not s.versions("sequence", name):
-            r = self.pipe.write_copy(name)
-            cs.stage = "emails_written"
-            self.report.actions.append(f"{name}: emails v{r.sequence_version} written "
-                                       f"({'passed' if r.verdict.passed else 'did not pass'} the critic)")
-            return True
-        if not s.is_approved("sequence", name):
-            return self._gate(name, cs, "sequence")
-        # --- list, qualify, research, launch
+        # --- segment check: a small scored sample before any email is written or looked up
+        if not cs.scouted:
+            return self._scout(name, cs)
         if cs.retired:
             return None
         leads = LeadStore(s.dir / "campaigns" / name)
         counts, state = leads.counts(), leads.state()
         pool = sum(counts.get(k, 0) for k in ("verified", "qualified", "researched", "uploaded"))
-        if counts.get("verified"):
+        # Searching stops when the source runs out, but people already found may still need emails.
+        more = not state.get("exhausted") or counts.get("found", 0) > 0
+        can_grow = pool < cfg.leads_per_campaign and more and not cs.stop_reason
+        if counts.get("verified") and not cs.stop_reason:
             r = self.pipe.qualify(name)
             cs.stage = "qualifying"
             self.report.actions.append(f"{name}: qualified {r.qualified} of {r.assessed} leads")
             return True if r.assessed else None
-        if counts.get("qualified"):
-            r = self.pipe.research(name, max_accounts=cfg.research_accounts_per_run)
-            cs.stage = "researching"
-            self.report.actions.append(f"{name}: researched {r.accounts} companies for {r.leads} leads"
-                                       + (f", left out {r.excluded} the research ruled out" if r.excluded else ""))
-            return True if r.leads else None
-        if counts.get("researched"):
-            return self._launch(name, cs)
+        # --- emails (G2): written once enough people fit, so no copy is paid for an empty segment
+        ready = counts.get("researched", 0) + counts.get("uploaded", 0) + \
+            (0 if cs.stop_reason else counts.get("qualified", 0))
+        if not s.versions("sequence", name):
+            if ready >= MIN_READY_FOR_COPY or (ready and not can_grow):
+                r = self.pipe.write_copy(name)
+                cs.stage = "emails_written"
+                self.report.actions.append(f"{name}: emails v{r.sequence_version} written for {ready} people "
+                                           f"who fit ({'passed' if r.verdict.passed else 'did not pass'} "
+                                           "the critic)")
+                return True
+        elif not s.is_approved("sequence", name):
+            return self._gate(name, cs, "sequence")
+        else:
+            if counts.get("qualified") and not cs.stop_reason:
+                r = self.pipe.research(name, max_accounts=cfg.research_accounts_per_run,
+                                       stop_share=RESEARCH_STOP_SHARE)
+                cs.stage = "researching"
+                self.report.actions.append(f"{name}: researched {r.accounts} companies for {r.leads} leads"
+                                           + (f", left out {r.excluded} the research ruled out" if r.excluded else ""))
+                if r.stopped_early:
+                    self._stop(name, cs, r.stopped_early)
+                    return True
+                return True if r.leads else None
+            if counts.get("researched"):
+                return self._launch(name, cs)
         f = funnel(s.dir / "campaigns" / name)
         if not cs.stop_reason and f["scored"] >= LOW_YIELD_SCORED and f["fit"] / f["scored"] < LOW_YIELD_RATE:
             self._stop(name, cs, f"low yield: {f['fit']} of {f['scored']} scored people fit "
                                  f"({f['fit'] / f['scored']:.0%}); the strategist will re-plan the slice")
             return True if counts.get("uploaded") else None
-        # Searching stops when the source runs out, but people already found may still need emails.
-        more = not state.get("exhausted") or counts.get("found", 0) > 0
-        if pool < cfg.leads_per_campaign and more and not cs.stop_reason:
+        if can_grow:
             if self.pipe.providers is None or self.pipe.providers.source is None:
                 self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
@@ -605,10 +714,48 @@ class Autopilot:
                 return None
             return self._launch(name, cs)
         self._wait(cs, "no leads left to add: the search is exhausted; the strategist will plan a new slice")
-        cs.retired = state.get("exhausted", False) and not counts.get("uploaded")
+        cs.retired = (state.get("exhausted", False) or bool(cs.stop_reason)) and not counts.get("uploaded")
         if cs.retired:
             cs.stop_reason = cs.stop_reason or "search ran out with no one to upload"
         return None
+
+    def _scout(self, name: str, cs: CampaignState):
+        """Segment check: find and score a small sample before writing emails or paying for email
+        lookups. Too few fit: the campaign stops and the strategist plans another segment."""
+        leads = LeadStore(self.store.dir / "campaigns" / name)
+        if leads.load():                           # a lead-pool campaign, or one from before the check
+            cs.scouted = True
+            return True
+        if self.pipe.providers is None or self.pipe.providers.source is None:
+            self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to check the segment")
+            return None
+        self._set_deadline()
+        r = self.pipe.build_list(name, SCOUT_SAMPLE, scout=True)
+        found = leads.load()
+        checked = [x for x in found if x.fit_score is not None
+                   or (x.status == "rejected" and x.reject_reason.startswith(("disqualified", "fit score")))]
+        fit = [x for x in found if x.status != "rejected" and x.fit_score is not None]
+        n, k = len(checked), len(fit)
+        rate = k / n if n else 0.0
+        summary = f"{k} of {n} sampled people fit ({rate:.0%})"
+        if n == 0 and r.added == 0:
+            problem = "the search found no one for this target"
+        elif n < SCOUT_MIN_CHECKED:
+            enough = k >= min(MIN_READY_FOR_COPY, self.cfg.leads_per_campaign)   # small, but fills the list
+            problem = "" if (k and (enough or not r.exhausted)) else f"only {r.added} people match the search"
+        else:
+            problem = "" if rate >= SCOUT_MIN_FIT_RATE else f"under {SCOUT_MIN_FIT_RATE:.0%} fit"
+        cs.scout = summary
+        if problem:
+            today = datetime.now(timezone.utc).date().isoformat()
+            self.state["scout_failures"] = [*self.state.get("scout_failures", []), today][-30:]
+            self._stop(name, cs, f"segment check: {summary}; {problem}, so no emails were written")
+            self._emit("campaign.scouted", name, passed=False, checked=n, fit=k)
+            return None
+        cs.scouted, cs.stage = True, "segment_checked"
+        self.report.actions.append(f"{name}: segment check passed, {summary}")
+        self._emit("campaign.scouted", name, passed=True, checked=n, fit=k)
+        return True
 
     def _launch(self, name: str, cs: CampaignState):
         cfg = self.cfg
