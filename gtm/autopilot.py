@@ -38,6 +38,7 @@ from gtm.agents.critic import judge
 from gtm.agents.replies import handle_replies
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
+from gtm.leadpool import funnel, lead_pools, seed_from_pool
 from gtm.leads import LeadStore, now
 from gtm.operator import LaunchError, LaunchRecord
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
@@ -49,6 +50,9 @@ ACTOR = "autopilot"
 ANSWERED = {"interested", "question", "objection", "referral", "not_now"}
 STOP = {"unsubscribe", "not_interested"}
 FINISH_DAYS = 14          # a 3-4 step sequence finishes within two weeks of the last upload
+LOW_YIELD_SCORED = 120    # people scored before a campaign can be stopped for low yield
+LOW_YIELD_RATE = 0.03     # under 3% of scored people fit: the search finds the wrong people
+NO_PROGRESS_RUNS = 3      # runs in a row with no lead moving toward an upload
 
 
 class AutopilotSettings(BaseModel):
@@ -101,6 +105,9 @@ class CampaignState:
     verdict: str = ""
     filled_at: str = ""                   # when its last leads were uploaded
     updated_at: str = ""
+    stop_reason: str = ""                 # why it stopped adding leads (low yield, no progress, list complete)
+    list_done: bool = False               # its list is complete and live: it no longer holds a slot
+    runs_no_progress: int = 0             # runs in a row in which no lead moved toward an upload
 
 
 @dataclass
@@ -370,8 +377,9 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 4. plan
     def active(self) -> list[str]:
-        """Campaigns that still hold a slot. One whose last leads were uploaded over FINISH_DAYS ago
-        has finished its sequence: it is retired so the strategist can plan the next one."""
+        """Campaigns that still hold a slot. One whose list is complete and live (list_done) stops holding
+        one: Instantly keeps sending and replies are still handled. One whose last leads were uploaded
+        over FINISH_DAYS ago has finished its sequence and is retired."""
         out = []
         cutoff = datetime.now(timezone.utc) - timedelta(days=FINISH_DAYS)
         for n in self.campaigns():
@@ -379,7 +387,7 @@ class Autopilot:
             if not cs.retired and cs.filled_at and datetime.fromisoformat(cs.filled_at) < cutoff:
                 cs.retired, cs.verdict = True, cs.verdict or "finished: every lead went through the sequence"
                 self._put(n, cs)
-            if not cs.retired:
+            if not cs.retired and not cs.list_done:
                 out.append(n)
         return out
 
@@ -393,11 +401,15 @@ class Autopilot:
         for n in self.campaigns():
             cs = self._campaign(n)
             existing.append({"name": n, "brief": self.store.read_brief(n), "stage": cs.stage,
-                             "retired": cs.retired, "verdict": cs.verdict})
+                             "retired": cs.retired, "verdict": cs.verdict, "stop_reason": cs.stop_reason,
+                             "funnel": funnel(self.store.dir / "campaigns" / n)})
+        pools = lead_pools(self.store.dir)
+        source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
         plan = plan_campaigns(self.pipe.llm, self.pipe.settings, self.store.load("brain", BusinessBrain),
                               self.store.load("general_icp", GeneralICP), existing=existing,
                               learnings=self.state.get("learnings", []), how_many=open_slots,
-                              guidance=self.cfg.guidance)
+                              guidance=self.cfg.guidance, lead_pools=pools, lead_source=source)
+        pool_ids = {p["pool_id"] for p in pools}
         self._archive("plans", plan)
         taken = set(self.campaigns())
         for pc in sorted(plan.campaigns, key=lambda c: c.priority)[:open_slots]:
@@ -415,12 +427,18 @@ class Autopilot:
             folder = self.store.dir / "campaigns" / slug
             folder.mkdir(parents=True, exist_ok=True)
             # JSON is valid YAML: the engine reads it as YAML, the GTM Engine page as JSON.
+            from_pool = pc.from_pool if pc.campaign_type == "lead_pool" and pc.from_pool in pool_ids else ""
             (folder / "brief.yaml").write_text(json.dumps(
-                {**brief.model_dump(), "planned_by": ACTOR, "risks": pc.risks}, indent=2))
+                {**brief.model_dump(), "planned_by": ACTOR, "risks": pc.risks,
+                 "campaign_type": pc.campaign_type, "from_pool": from_pool}, indent=2))
             self._put(slug, CampaignState(stage="planned"))
             taken.add(slug)
-            self.report.actions.append(f"planned campaign '{pc.name}'")
-            self._emit("campaign.planned", slug, priority=pc.priority)
+            seeded = seed_from_pool(self.store.dir, from_pool, slug) if from_pool else 0
+            pool_ids.discard(from_pool)            # one campaign per pool
+            self.report.actions.append(f"planned campaign '{pc.name}' ({pc.campaign_type}"
+                                       + (f", {seeded} people from a lead pool" if seeded else "") + ")")
+            self._emit("campaign.planned", slug, priority=pc.priority, campaign_type=pc.campaign_type,
+                       from_pool=from_pool, seeded=seeded)
 
     # ------------------------------------------------------------------ 5. advance
     def advance_all(self) -> None:
@@ -439,6 +457,7 @@ class Autopilot:
         """Move one campaign forward until it needs a person, a key, time, or more budget."""
         cs = self._campaign(name)
         cs.waiting_for = ""
+        before = self._progress(name)
         for _ in range(12):                        # bounded: each pass does at most one step
             self._check_budget()
             seen = len(self.report.actions)
@@ -448,12 +467,39 @@ class Autopilot:
             self._put(name, cs)
             if step is None:
                 break
+        if "list stopped growing" in cs.waiting_for and self._progress(name) == before:
+            cs.runs_no_progress += 1
+            if cs.runs_no_progress >= NO_PROGRESS_RUNS:
+                self._stop(name, cs, f"no progress for {cs.runs_no_progress} runs: the search adds no one "
+                                     "who fits; the strategist will re-plan the slice")
+        else:
+            cs.runs_no_progress = 0
         self._put(name, cs)
         if cs.waiting_for:
             self.report.waiting.append(f"{name}: {cs.waiting_for}")
 
     def _wait(self, cs: CampaignState, reason: str) -> None:
         cs.waiting_for = reason
+
+    def _progress(self, name: str) -> int:
+        """Leads that got somewhere: checked emails and people who fit."""
+        counts = LeadStore(self.store.dir / "campaigns" / name).counts()
+        return sum(counts.get(k, 0) for k in ("verified", "qualified", "researched", "uploaded"))
+
+    def _stop(self, name: str, cs: CampaignState, reason: str) -> None:
+        """Stop adding leads. With nothing uploaded the campaign retires; with uploads its sequence
+        keeps running and it frees its slot. Either way the strategist sees why, and plans again."""
+        cs.stop_reason, cs.waiting_for = reason, ""
+        uploaded = LeadStore(self.store.dir / "campaigns" / name).counts().get("uploaded", 0)
+        if uploaded:
+            cs.filled_at = cs.filled_at or now()
+            cs.list_done = True
+        else:
+            cs.retired = True
+            cs.verdict = cs.verdict or f"stopped: {reason}"
+        self.state["learnings"] = [*self.state.get("learnings", []), f"{name} stopped early: {reason}"][-30:]
+        self.report.actions.append(f"{name}: stopped ({reason})")
+        self._emit("campaign.stopped", name, reason=reason, uploaded=uploaded)
 
     def _next_step(self, name: str, cs: CampaignState):
         s, cfg = self.store, self.cfg
@@ -493,7 +539,14 @@ class Autopilot:
             return True if r.leads else None
         if counts.get("researched"):
             return self._launch(name, cs)
-        if pool < cfg.leads_per_campaign and not state.get("exhausted"):
+        f = funnel(s.dir / "campaigns" / name)
+        if not cs.stop_reason and f["scored"] >= LOW_YIELD_SCORED and f["fit"] / f["scored"] < LOW_YIELD_RATE:
+            self._stop(name, cs, f"low yield: {f['fit']} of {f['scored']} scored people fit "
+                                 f"({f['fit'] / f['scored']:.0%}); the strategist will re-plan the slice")
+            return True if counts.get("uploaded") else None
+        # Searching stops when the source runs out, but people already found may still need emails.
+        more = not state.get("exhausted") or counts.get("found", 0) > 0
+        if pool < cfg.leads_per_campaign and more and not cs.stop_reason:
             if self.pipe.providers is None or self.pipe.providers.source is None:
                 self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
@@ -513,10 +566,17 @@ class Autopilot:
                 cs.filled_at = now()
             if LaunchRecord(s.dir / "campaigns" / name).load().get("status") == "active":
                 cs.stage = "live"
+                if not cs.list_done:               # nothing left to add: free the slot for a new campaign
+                    cs.list_done = True
+                    cs.stop_reason = cs.stop_reason or (f"list complete: {counts['uploaded']} people uploaded; "
+                                                        "Instantly keeps sending the sequence")
+                    self.report.actions.append(f"{name}: list complete, its slot is free for the next campaign")
                 return None
             return self._launch(name, cs)
         self._wait(cs, "no leads left to add: the search is exhausted; the strategist will plan a new slice")
         cs.retired = state.get("exhausted", False) and not counts.get("uploaded")
+        if cs.retired:
+            cs.stop_reason = cs.stop_reason or "search ran out with no one to upload"
         return None
 
     def _launch(self, name: str, cs: CampaignState):

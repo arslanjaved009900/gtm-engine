@@ -17,11 +17,12 @@ OK = Review(approve=True, blocking_reasons=[], notes=["fine"], confidence=4)
 NO = Review(approve=False, blocking_reasons=["targets an excluded segment"], notes=[], confidence=4)
 
 
-def planned(name="CFOs hiring controllers") -> PlannedCampaign:
+def planned(name="CFOs hiring controllers", campaign_type="trigger", from_pool="") -> PlannedCampaign:
     return PlannedCampaign(name=name, priority=1, goal="8 positive replies from 400", offer_or_lead_magnet="Close benchmark",
                            cta_type="interest_check", segment_hint="SaaS 201-500, CFO, hiring controllers",
                            regions=["United States"], target_contacts_per_month=400, notes="Lead with P1.",
-                           why_now="Hiring signals close pain.", expected_signal="1% positive replies", risks=[])
+                           why_now="Hiring signals close pain.", expected_signal="1% positive replies", risks=[],
+                           campaign_type=campaign_type, from_pool=from_pool)
 
 
 @pytest.fixture
