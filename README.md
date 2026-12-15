@@ -145,6 +145,10 @@ gtm autopilot northwind --once      # one full run by hand
 
 All Phase 2 limits still apply in code: verified emails only, suppression, credit caps, the Guardian's caps and pauses (only a person lifts a Guardian pause).
 
+## Lead source without Apollo
+
+With no Apollo key (or `GTM_PEOPLE_SOURCE=treg`), the List Builder searches people through Treg's routed `treg.people.search` (27 providers, cheapest first; `gtm/providers/treg_search.py`). Each call asks for 25 rows and is capped at `GTM_TREG_SEARCH_MAX_COST` (default $0.50) with `X-Treg-Route-Max-Cost`. It runs one location of the campaign target at a time, and keeps Treg's page cursor in `treg_cursors.json` in the client folder so the next run continues. Emails still come from `treg.people.email.find` under the cost rule below, and are verified before anyone is emailed. Treg spend is recorded per job next to Claude's.
+
 ## Treg and the cost rule
 
 Apollo stays the free people search and the first email finder. Leads it can't find an email for go to Treg's `treg.people.email.find`, which tries many data providers, cheapest first, and checks each address in the same call (`X-Treg-Route-Verify: strict`). A `valid` verdict counts as verified, so those leads skip the separate Instantly check.

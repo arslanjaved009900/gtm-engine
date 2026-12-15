@@ -158,6 +158,7 @@ class TregEnricher:
     name = "treg"
 
     def __init__(self, client: TregClient, budget: TregBudget, account: str):
+        self.spent_micro = 0          # this run's Treg cost, reported as spend
         self.client, self.budget, self.account = client, budget, account
 
     def enrich(self, leads: list[Lead], max_credits: int) -> EnrichResult:
@@ -187,6 +188,7 @@ class TregEnricher:
             meta = answer.body.get("_treg") or {}
             email = (output.get("email") or "").strip().lower()
             pending = answer.status == 202 or meta.get("outcome") == "pending"
+            self.spent_micro += answer.cost_micro
             self.budget.record(cost_micro=answer.cost_micro, found=bool(email) and not pending,
                                client=self.account)
             if pending:

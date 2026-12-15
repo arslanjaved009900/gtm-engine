@@ -195,6 +195,9 @@ class Autopilot:
                 except OutOfBudget:
                     raise
                 except Exception as exc:  # noqa: BLE001 - one failing step must not stop the others
+                    if "credit balance is too low" in str(exc):
+                        raise OutOfBudget("the Anthropic account is out of credit: top it up in the Claude "
+                                          "Console (Plans & Billing); every agent is paused until then") from exc
                     log.exception("Autopilot step %s failed", step.__name__)
                     self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
         except OutOfBudget as exc:
@@ -471,8 +474,8 @@ class Autopilot:
         if counts.get("researched"):
             return self._launch(name, cs)
         if pool < cfg.leads_per_campaign and not state.get("exhausted"):
-            if "APOLLO_API_KEY" in self.missing or self.pipe.providers is None:
-                self._wait(cs, "an Apollo API key on the GTM Engine page to build the lead list")
+            if self.pipe.providers is None or self.pipe.providers.source is None:
+                self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
             if "INSTANTLY_API_KEY" in self.missing:
                 self._wait(cs, "an Instantly API key on the GTM Engine page to verify emails")

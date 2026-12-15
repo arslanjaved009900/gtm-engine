@@ -167,3 +167,50 @@ def test_instantly_replies_answer_interest_and_blocklist():
     i.block("pat@acme.com")
     assert seen[-1][1] == "/api/v2/block-lists-entries" and seen[-1][3] == {"bl_value": "pat@acme.com"}
     assert i.step_stats("cmp") == [{"step": 0, "variant": 1, "sent": 40, "replies": 2}]
+
+
+def test_treg_people_search_pages_by_cursor_and_location(tmp_path):
+    from gtm.providers.treg import TregClient
+    from gtm.providers.treg_search import TregPeopleSource, row_to_lead
+    sent = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        sent.append((req.url.path, body, req.headers.get("x-treg-route-max-cost")))
+        if body.get("country") == "US" and "cursor" not in body:
+            return httpx.Response(200, headers={"x-treg-cost-micro": "20000"}, json={"output": {"people": [
+                {"full_name": "Pat Lee", "title": "Founder", "company_name": "Acme", "company_domain": "https://www.acme.com/",
+                 "linkedin_url": "https://linkedin.com/in/pat"},
+                {"name": "No Domain", "title": "CEO"}], "next_cursor": "c2"}})
+        if body.get("cursor") == "c2":
+            return httpx.Response(200, json={"output": {"people": [], "next_cursor": None}})
+        return httpx.Response(200, json={"output": {"people": [
+            {"first_name": "Kim", "last_name": "Ng", "job_title": "CEO", "domain": "initech.co.uk"}]}})
+
+    client = TregClient("tok", http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda s: None)
+    f = filters(person_titles=["Founder", "CEO"], locations=["United States", "United Kingdom"])
+    src = TregPeopleSource(client, tmp_path / "cursors.json", max_cost_usd=0.5)
+    p1 = src.search(f, 1)
+    assert [(lead.first_name, lead.company_domain) for lead in p1.leads] == [("Pat", "acme.com")] and p1.has_more
+    assert sent[0][0] == "/call/treg.people.search" and sent[0][1]["title"] == ["Founder", "CEO"]
+    assert sent[0][1]["country"] == "US" and sent[0][2] == "0.500000"
+    assert src.spent_micro == 20000
+    # a new object (next run) resumes from the saved cursor
+    src2 = TregPeopleSource(client, tmp_path / "cursors.json")
+    assert src2.search(f, 2).leads == [] and sent[-1][1]["cursor"] == "c2"
+    p3 = src2.search(f, 3)
+    assert sent[-1][1]["country"] == "GB" and p3.leads[0].key.startswith("treg:") and not p3.has_more
+    assert src2.search(f, 4).leads == []
+    assert row_to_lead({"title": "CEO"}) is None
+
+
+def test_factory_uses_treg_search_without_apollo(monkeypatch, tmp_path):
+    from gtm.config import Settings
+    from gtm.providers.factory import build_providers
+    for k in ("APOLLO_API_KEY", "APOLLO_API_KEY_ACME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("TREG_API_KEY", "t")
+    monkeypatch.setenv("INSTANTLY_API_KEY", "i")
+    built = build_providers("acme", Settings(data_dir=tmp_path))
+    assert built.missing == [] and built.providers.source.name == "treg"
+    assert [e.__class__.__name__ for e in built.providers.enrichers] == ["TregEnricher"]
