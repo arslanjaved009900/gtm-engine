@@ -160,6 +160,15 @@ def run_step(job: dict, store: ClientStore, pipe) -> str:
     raise ValueError(f"Unknown step {command!r}.")
 
 
+def _treg_spend(pipe) -> float:
+    """What Treg charged this job: people search plus email finding, in USD."""
+    providers = getattr(pipe, "providers", None)
+    if providers is None:
+        return 0.0
+    parts = [getattr(providers, "source", None), *(getattr(providers, "enrichers", None) or [])]
+    return sum(int(getattr(p, "spent_micro", 0) or 0) for p in parts) / 1_000_000
+
+
 def _need_keys(pipe, *names: str) -> None:
     missing = [n for n in names if n in (getattr(pipe, "missing_keys", None) or [])]
     if missing:
@@ -176,6 +185,8 @@ def explain(exc: BaseException) -> str:
     name = type(exc).__name__
     if "Authentication" in name or "PermissionDenied" in name:
         return "The Claude API key was refused. Check it on the GTM Engine page."
+    if "credit balance is too low" in str(exc):
+        return "The Anthropic account is out of credit. Top it up in the Claude Console (Plans & Billing)."
     if "RateLimit" in name:
         return "Claude is busy or the account is out of credit. Try again later."
     return f"{name}: {exc}"
@@ -220,6 +231,13 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         files = changed_files(root, client, before)
         if files:
             call("push", client=client, files=files)
+        treg = _treg_spend(pipe)
+        if treg > 0:
+            try:
+                call("spend", rows=[{"client": client, "campaign": job.get("campaign") or "", "job_id": job["id"],
+                                     "source": "treg", "usd": round(treg, 6), "detail": job["command"]}])
+            except SystemExit as exc:  # spend reporting must never fail the job
+                log.warning("Could not record Treg spend: %s", exc)
         cost = float(getattr(getattr(pipe, "llm", None), "cost_usd", 0) or 0)
         if cost > 0:
             try:

@@ -32,8 +32,9 @@ def build_providers(client: str, settings: Settings, *, strict: bool = False) ->
     missing = []
     apollo_key = optional_secret("APOLLO_API_KEY", client)
     instantly_key = optional_secret("INSTANTLY_API_KEY", client)   # one Instantly workspace per client
-    if not apollo_key:
-        missing.append("APOLLO_API_KEY")
+    treg_key = optional_secret("TREG_API_KEY", client)
+    if not apollo_key and not treg_key:
+        missing.append("APOLLO_API_KEY")                           # no people source at all
     if not instantly_key:
         missing.append("INSTANTLY_API_KEY")
     if strict and missing:
@@ -41,9 +42,16 @@ def build_providers(client: str, settings: Settings, *, strict: bool = False) ->
     apollo = Apollo(apollo_key) if apollo_key else None
     instantly = Instantly(instantly_key) if instantly_key else None
     available: dict[str, object] = {"apollo": apollo} if apollo else {}
-    if token := optional_secret("TREG_API_KEY", client):         # Treg is optional
+    source = apollo
+    if treg_key:                                                   # Treg is optional
         from gtm.providers.treg import TregBudget, TregClient, TregEnricher
+        treg = TregClient(treg_key)
         budget = TregBudget(settings.treg_ledger, settings.treg_max_cost_per_1000, settings.treg_max_per_lead)
-        available["treg"] = TregEnricher(TregClient(token), budget, account=client)
+        available["treg"] = TregEnricher(treg, budget, account=client)
+        # People search: Apollo when there is a key, otherwise Treg's routed people search.
+        if apollo is None or settings.people_source == "treg":
+            from gtm.providers.treg_search import TregPeopleSource
+            source = TregPeopleSource(treg, settings.data_dir / client / "treg_cursors.json",
+                                      max_cost_usd=settings.treg_search_max_cost)
     enrichers = [available[name] for name in settings.enrichers if name in available]
-    return Built(Providers(source=apollo, enrichers=enrichers, verifier=instantly, sender=instantly), missing)
+    return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=instantly), missing)

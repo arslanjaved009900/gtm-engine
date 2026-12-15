@@ -112,14 +112,16 @@ def test_plans_targets_writes_builds_and_launches_without_a_person(client, setti
     assert "planned campaign" in (client.dir / "autopilot" / "log.md").read_text()
 
 
-def test_missing_apollo_key_waits_instead_of_failing(client, settings, campaign_icp):
+def test_no_people_source_waits_instead_of_failing(client, settings, campaign_icp):
     seq = make_sequence()
     llm = FakeLLM({"CampaignPlan": [CampaignPlan(campaigns=[planned()], skipped_ideas=[])],
                    "CampaignICP": [campaign_icp], "Review": [OK, OK], "Sequence": [seq],
                    "Critique": [make_critique(seq)]})
-    r = Autopilot(make_pipe(client, settings, llm), cfg(), missing_keys=["APOLLO_API_KEY"]).run()
+    pipe = make_pipe(client, settings, llm)
+    pipe.providers.source = None                       # neither an Apollo nor a Treg key
+    r = Autopilot(pipe, cfg(), missing_keys=["APOLLO_API_KEY"]).run()
     assert r.errors == []
-    assert "Apollo API key" in r.note()
+    assert "Apollo or Treg API key" in r.note()
     assert client.is_approved("sequence", SLUG)
 
 
@@ -247,3 +249,11 @@ def test_picks_healthy_matching_inboxes_when_none_are_set(client, settings, camp
     assert sender.created[0]["email_list"] == ["a@getnorthwind.com", "b@northwindhq.com"]
     assert sender.created[0]["daily_limit"] == 2 * 30                 # campaign total = inboxes x per inbox
     assert sender.activated == ["cmp-1"]
+
+
+def test_out_of_claude_credit_stops_cleanly(client, settings):
+    class Broke:
+        def structured(self, **kw):
+            raise RuntimeError("400 Your credit balance is too low to access the Anthropic API.")
+    r = Autopilot(make_pipe(client, settings, Broke()), cfg()).run()
+    assert r.errors == [] and "out of credit" in r.note()

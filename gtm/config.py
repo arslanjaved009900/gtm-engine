@@ -83,6 +83,9 @@ class Settings:
     treg_max_cost_per_1000: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_COST_PER_1000", "10")))
     treg_max_per_lead: float = field(default_factory=lambda: float(_env("GTM_TREG_MAX_PER_LEAD", "0.25")))
 
+    # People search: "apollo" (default when an Apollo key exists) or "treg" (routed people search).
+    people_source: str = field(default_factory=lambda: _env("GTM_PEOPLE_SOURCE", "apollo").strip().lower())
+    treg_search_max_cost: float = field(default_factory=lambda: float(_env("GTM_TREG_SEARCH_MAX_COST", "0.5")))
     treg_ledger_file: Path | None = None   # default: <data_dir>/treg_ledger.json, shared by all clients
 
     @property
