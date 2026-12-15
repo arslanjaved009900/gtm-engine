@@ -76,6 +76,7 @@ class ResearchReport:
     with_research: int = 0
     fallbacks: int = 0
     excluded: int = 0            # research showed the lead should not be emailed
+    stopped_early: str = ""       # why research stopped before the list was done
     problems: list[str] = field(default_factory=list)
 
 
@@ -168,9 +169,10 @@ class Pipeline:
         return [lead for d in sorted(root.iterdir()) if d.is_dir() and d.name != campaign
                 for lead in LeadStore(d).load()]
 
-    def build_list(self, campaign: str, limit: int) -> ListReport:
-        """List Builder: search, suppress, dedupe, enrich (waterfall), verify."""
-        activity.step("list_builder", "Building the lead list", campaign)
+    def build_list(self, campaign: str, limit: int, scout: bool = False) -> ListReport:
+        """List Builder: search, suppress, dedupe, enrich (waterfall), verify. With `scout`, only search
+        and score a sample (the segment check): no email is looked up, so it costs little."""
+        activity.step("list_builder", "Checking the segment" if scout else "Building the lead list", campaign)
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
         brief = self._brief(campaign)
@@ -192,9 +194,10 @@ class Pipeline:
             max_per_company=min(brief.max_contacts_per_company, self.settings.caps.max_contacts_per_company),
             companies=getattr(p, "companies", None),
             # Score first when a company-data source fills the facts; otherwise score after verification.
+            # The segment check always scores, facts or not: deciding is its whole point.
             prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
-            if getattr(p, "companies", None) is not None else None)
-        return builder.run(icp.search_filters, brief, limit)
+            if scout or getattr(p, "companies", None) is not None else None)
+        return builder.run(icp.search_filters, brief, limit, enrich=not scout)
 
     def _gate(self, leads: list[Lead], icp: CampaignICP, report: "QualifyReport | None") -> list[Lead]:
         """Leave out, before any paid step, the leads the data already rules out (size, trigger)."""
@@ -285,8 +288,12 @@ class Pipeline:
         self._emit("list.qualified", campaign, "qualifier", **report.__dict__)
         return report
 
-    def research(self, campaign: str, max_accounts: int = 50) -> ResearchReport:
-        """Account Researcher + Personalizer: one true observation per lead, or the safe fallback."""
+    def research(self, campaign: str, max_accounts: int = 50, stop_share: float = 0.0,
+                 stop_after: int = 10) -> ResearchReport:
+        """Account Researcher + Personalizer: one true observation per lead, or the safe fallback.
+        With `stop_share`, research stops once `stop_after` leads have been through it (this run and
+        earlier ones) and more than that share were ruled out: the targeting is off, and paying to
+        research the rest would mostly buy more rejections."""
         self.store.require_approved("sequence", campaign, gate="G2")
         brain = self.store.load("brain", BusinessBrain)
         icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
@@ -300,6 +307,8 @@ class Pipeline:
         notes_dir = ls.dir / "research"
         notes_dir.mkdir(parents=True, exist_ok=True)
         report = ResearchReport()
+        ruled_out = sum(1 for lead in leads if lead.status == "rejected" and (lead.reject_reason or "").startswith("research:"))
+        passed = sum(1 for lead in leads if lead.status in ("researched", "uploaded"))
         accounts = list(by_domain.items())[:max_accounts]
         activity.step("researcher", "Researching companies and writing first lines", campaign,
                       total=len(accounts), unit="companies")
@@ -331,6 +340,11 @@ class Pipeline:
             ls.save(leads)
             self._emit("lead.researched", campaign, "account_researcher", domain=domain, leads=len(group),
                        found=NOTHING_FOUND not in notes)
+            out, kept = ruled_out + report.excluded, passed + report.leads
+            if stop_share and out + kept >= stop_after and out / (out + kept) > stop_share:
+                report.stopped_early = (f"research ruled out {out} of {out + kept} leads; the targeting "
+                                        "is off, so the rest were not researched")
+                break
         return report
 
     def launch(self, campaign: str, activate: bool = False) -> LaunchResult:

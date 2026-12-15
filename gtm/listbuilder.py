@@ -237,7 +237,9 @@ class ListBuilder:
         if counts:
             self._emit("list.verified", **counts)
 
-    def run(self, filters: SearchFilters, brief: CampaignBrief, limit: int) -> ListReport:
+    def run(self, filters: SearchFilters, brief: CampaignBrief, limit: int, enrich: bool = True) -> ListReport:
+        """Search, describe, score, then (with `enrich`) look up and verify emails. `enrich=False` is the
+        segment check: it finds and scores a sample and pays for no email lookup."""
         report = ListReport()
         all_leads = self.leads.load()
         self.search(filters, limit, all_leads, report)
@@ -250,6 +252,9 @@ class ListBuilder:
             pre = self.prequalify(fresh)
             report.prequalified, report.prescored = pre.qualified, pre.assessed
             self.leads.save(all_leads)
+        if not enrich:
+            self._emit("list.scouted", **{k: v for k, v in report.__dict__.items()})
+            return report
         self.enrich(all_leads, brief.max_enrichment_credits, report)
         self.leads.save(all_leads)
         self.verify(all_leads, brief.allow_catch_all, report)

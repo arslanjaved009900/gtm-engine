@@ -117,6 +117,8 @@ def test_no_progress_for_three_runs_stops(client, settings, campaign_icp):
     _approved(client, campaign_icp, "slow")
     for run in range(3):
         ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
+        if run == 0:
+            ap._put("slow", CampaignState(scouted=True))           # its segment check passed earlier
         ap.pipe.build_list = lambda name, limit: ListReport()      # searches, adds no one, spends nothing
         ap.advance("slow")
         assert ap._campaign("slow").runs_no_progress == (run + 1) % 3 or run == 2
