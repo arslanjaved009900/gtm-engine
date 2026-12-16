@@ -15,6 +15,12 @@ but only when the code checks also pass (proof ids exist, scoring sums to 100, t
 passed) and the reviewer is confident. Otherwise the step is redone with the reasons, up to
 `max_redos` times, and then waits for a person. Approvals are recorded as "autopilot".
 
+Agent modes (`agents` in autopilot.json, set on the Agent settings page): each agent works on its own
+("auto"), asks a person first ("ask"), works only when told to in the team chat ("manual"), or does not
+run ("off"); see AGENT_MODES. With the autopilot switched off, every agent that builds campaigns is
+manual: the agents still answer replies (per the Reply Handler's mode) and protect the inboxes, and do
+anything else only when a person tells them to go ahead in the chat.
+
 Hard limits stay in code whatever the settings say: Deliverability Guardian caps, credit caps,
 suppression, verified emails only, and the run's Claude budget and time limit.
 
@@ -39,7 +45,7 @@ from gtm.agents.replies import handle_replies
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
 from gtm.leadpool import funnel, lead_pools, seed_from_pool
-from gtm.leads import LeadStore, now
+from gtm.leads import LeadStore, jsonl_lines, now
 from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
 from gtm.store import ClientStore, GateError, slugify
@@ -62,9 +68,30 @@ RESEARCH_STOP_SHARE = 0.5 # research ruling out over half the leads stops the ca
 PER_LEAD_CHECK_FROM = 5.0 # US$ a campaign spends before its cost per uploaded lead is checked
 
 
+# The modes each agent can be set to, the first being the default. "ask" means a person approves
+# (the Reviewer's approvals, the Operator's start of sending, the Reply Handler's answers as drafts);
+# "manual" means the agent works only when told to go ahead in the team chat.
+AGENT_MODES: dict[str, tuple[str, ...]] = {
+    "strategist": ("auto", "manual"),            # plans new campaigns
+    "icp": ("auto", "manual"),                   # writes each campaign's target
+    "reviewer": ("auto", "ask"),                 # approves targets and emails
+    "list_builder": ("auto", "manual"),          # finds people and checks their emails
+    "qualifier": ("auto", "manual"),             # scores people against the target
+    "copywriter": ("auto", "manual"),            # writes the emails
+    "researcher": ("auto", "manual"),            # researches companies before sending
+    "operator": ("auto", "ask", "manual"),       # uploads leads and starts sending
+    "reply_handler": ("ask", "auto", "off"),     # answers replies (ask: drafts for a person)
+    "analyst": ("auto", "off"),                  # daily results and learnings
+}
+# Agents that build campaigns: manual whenever the autopilot is switched off.
+WORK_AGENTS = ("strategist", "icp", "list_builder", "qualifier", "copywriter", "researcher", "operator")
+
+
 class AutopilotSettings(BaseModel):
     """`autopilot.json`. Missing fields take these defaults."""
     enabled: bool = False
+    agents: dict[str, str] = Field(default_factory=dict, description="Mode per agent (see AGENT_MODES); "
+                                   "missing agents follow the older switches below.")
     auto_approve: bool = Field(True, description="Reviewer approves strategy and copy that pass every check.")
     auto_launch: bool = Field(True, description="Create the Instantly campaign and upload leads.")
     auto_activate: bool = Field(True, description="Start sending once leads are uploaded.")
@@ -111,6 +138,32 @@ def load_settings(store: ClientStore) -> AutopilotSettings:
         raise ValueError(f"autopilot.json is not valid: {exc}") from exc
 
 
+def agent_mode(cfg: AutopilotSettings, agent: str) -> str:
+    """The mode an agent is set to. Without an explicit choice, the older switches decide."""
+    allowed = AGENT_MODES[agent]
+    chosen = (cfg.agents or {}).get(agent, "")
+    if chosen in allowed:
+        return chosen
+    if agent == "reviewer":
+        return "auto" if cfg.auto_approve else "ask"
+    if agent == "operator":
+        return "manual" if not cfg.auto_launch else "auto" if cfg.auto_activate else "ask"
+    if agent == "reply_handler":
+        return {"send": "auto", "draft": "ask", "off": "off"}.get(cfg.reply_mode, "ask")
+    return allowed[0]
+
+
+def apply_agent_modes(cfg: AutopilotSettings) -> AutopilotSettings:
+    """Carry the agents' modes into the switches the steps read."""
+    reviewer, operator, replies = (agent_mode(cfg, a) for a in ("reviewer", "operator", "reply_handler"))
+    return cfg.model_copy(update={
+        "auto_approve": reviewer == "auto",
+        "auto_launch": operator != "manual",
+        "auto_activate": operator == "auto",
+        "reply_mode": {"auto": "send", "ask": "draft", "off": "off"}[replies],
+    })
+
+
 @dataclass
 class CampaignState:
     stage: str = "planned"
@@ -127,6 +180,7 @@ class CampaignState:
     scout: str = ""                       # what the segment check found
     pending_target: str = ""              # a person's chat instruction: rewrite the target with it
     pending_copy: str = ""                # a person's chat instruction: (re)write the emails with it
+    go: list[str] = field(default_factory=list)   # manual agents a person told to go ahead (this run)
 
 
 @dataclass
@@ -154,7 +208,7 @@ class Autopilot:
     def __init__(self, pipe, settings: AutopilotSettings | None = None, missing_keys: list[str] | None = None,
                  clock=time.monotonic, credit_usd_left: float | None = None):
         self.pipe, self.store = pipe, pipe.store
-        self.cfg = settings or load_settings(self.store)
+        self.cfg = apply_agent_modes(settings or load_settings(self.store))
         # What the customer's credits still cover, in USD of AI and lead-data cost (None: no credit limit).
         self.credit_usd_left = credit_usd_left
         self.missing = set(missing_keys or [])
@@ -162,6 +216,24 @@ class Autopilot:
         self.clock, self.started = clock, clock()
         self.state_path = self.store.dir / "autopilot" / "status.json"
         self.state = self._load_state()
+        self.plan_go = False              # a person told the Strategist to plan now (manual or switched off)
+
+    # ------------------------------------------------------------------ agent modes
+    def mode(self, agent: str) -> str:
+        """The agent's mode for this run: campaign-building agents are manual while switched off."""
+        if not self.cfg.enabled and agent in WORK_AGENTS:
+            return "manual"
+        return agent_mode(self.cfg, agent)
+
+    def _may(self, agent: str, cs: CampaignState) -> bool:
+        """Whether an agent may do its campaign step now; a manual one only when told to go ahead."""
+        return self.mode(agent) != "manual" or agent in cs.go
+
+    def _hold(self, agent: str, cs: CampaignState) -> None:
+        from gtm.chat import NAMES
+        why = "the autopilot is off" if not self.cfg.enabled else "it is set to manual"
+        self._wait(cs, f"a person to tell @{NAMES.get(agent, agent)} to go ahead in the chat ({why})")
+        return None
 
     # ------------------------------------------------------------------ state
     def _load_state(self) -> dict:
@@ -210,7 +282,7 @@ class Autopilot:
     def _run_cost(self) -> float:
         """What this run has spent so far: Claude plus Treg (people search, company facts, emails)."""
         cost = float(getattr(self.pipe.llm, "cost_usd", 0) or 0)
-        p = self.pipe.providers
+        p = getattr(self.pipe, "providers", None)
         if p is not None:
             for part in [getattr(p, "source", None), getattr(p, "companies", None),
                          *(getattr(p, "enrichers", None) or [])]:
@@ -298,9 +370,14 @@ class Autopilot:
 
     # ------------------------------------------------------------------ main loop
     def run(self) -> RunReport:
+        # Switched off, the agents still read the chat, answer replies and protect the inboxes; they
+        # build campaigns only when told to (see mode()).
+        self.plan_go = bool(self.state.pop("plan_go", False))
         if not self.cfg.enabled:
-            self.report.waiting.append("autopilot is off for this client")
-            return self.report
+            from gtm.chat import pending
+            if not (pending(self.store) or self.plan_go or self.live_campaigns()):
+                self.report.waiting.append("autopilot is off: the agents act on your commands in the chat")
+                return self.report
         try:
             if not (self.store.is_approved("brain") and self.store.is_approved("general_icp")):
                 self.report.waiting.append("a person to approve the business profile and the ideal customer")
@@ -324,6 +401,8 @@ class Autopilot:
                 from gtm.chat import post
                 post(self.store, "autopilot", f"Paused: {exc}.", to="you", dedupe=True)
         finally:
+            if not self.cfg.enabled and not self.report.actions:
+                self.report.waiting.append("autopilot is off: the agents act on your commands in the chat")
             self._save()
         return self.report
 
@@ -342,7 +421,7 @@ class Autopilot:
         return out
 
     def _sender(self):
-        if "INSTANTLY_API_KEY" in self.missing or self.pipe.providers is None:
+        if "INSTANTLY_API_KEY" in self.missing or getattr(self.pipe, "providers", None) is None:
             return None
         return self.pipe.providers.sender
 
@@ -362,7 +441,7 @@ class Autopilot:
         brain = self.store.load("brain", BusinessBrain)
         for name, rec in self.live_campaigns():
             path = self.store.dir / "campaigns" / name / "replies.jsonl"
-            seen = {json.loads(line)["reply_id"] for line in path.read_text().splitlines() if line.strip()} \
+            seen = {json.loads(line)["reply_id"] for line in jsonl_lines(path.read_text())} \
                 if path.exists() else set()
             own = {e.lower() for e in self.pipe._brief(name).sender_emails}
             new = [r for r in sender.list_replies(rec["campaign_id"])
@@ -463,6 +542,8 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 3. analyze
     def analyze(self) -> None:
+        if self.mode("analyst") == "off" or not self.cfg.enabled:
+            return
         activity.step("analyst", "Analysing campaign results")
         sender = self._sender()
         last = self.state.get("last_analysis") or ""
@@ -504,7 +585,7 @@ class Autopilot:
         path = self.store.dir / "campaigns" / name / "replies.jsonl"
         counts: dict[str, int] = {}
         if path.exists():
-            for line in path.read_text().splitlines():
+            for line in jsonl_lines(path.read_text()):
                 if line.strip():
                     c = json.loads(line)["category"]
                     counts[c] = counts.get(c, 0) + 1
@@ -527,8 +608,13 @@ class Autopilot:
         return out
 
     def plan(self) -> None:
+        if self.mode("strategist") == "manual" and not self.plan_go:
+            return
         activity.step("strategist", "Planning the next campaigns")
         open_slots = self.cfg.max_active_campaigns - len(self.active())
+        if self.mode("strategist") == "manual":
+            open_slots = min(max(open_slots, 0), 1)    # told to go ahead: one new campaign
+            self.plan_go = False if open_slots else self.plan_go
         if open_slots <= 0:
             return
         today = datetime.now(timezone.utc).date().isoformat()
@@ -620,6 +706,7 @@ class Autopilot:
         finally:
             led = self._ledger()["campaigns"]
             led[name] = round(led.get(name, 0.0) + self._run_cost() - since, 4)
+            cs.go = []                         # a go-ahead covers this run only
         if "list stopped growing" in cs.waiting_for and self._progress(name) == before:
             cs.runs_no_progress += 1
             if cs.runs_no_progress >= NO_PROGRESS_RUNS:
@@ -672,6 +759,8 @@ class Autopilot:
         s, cfg = self.store, self.cfg
         # --- campaign target (G1)
         if not s.versions("campaign_icp", name):
+            if not self._may("icp", cs):
+                return self._hold("icp", cs)
             v = self.pipe.campaign_icp(name)
             cs.stage = "target_written"
             self.report.actions.append(f"{name}: campaign target v{v} written")
@@ -686,6 +775,8 @@ class Autopilot:
             return self._gate(name, cs, "campaign_icp")
         # --- segment check: a small scored sample before any email is written or looked up
         if not cs.scouted:
+            if not self._may("list_builder", cs):
+                return self._hold("list_builder", cs)
             return self._scout(name, cs)
         if cs.retired:
             return None
@@ -696,6 +787,8 @@ class Autopilot:
         more = not state.get("exhausted") or counts.get("found", 0) > 0
         can_grow = pool < cfg.leads_per_campaign and more and not cs.stop_reason
         if counts.get("verified") and not cs.stop_reason:
+            if not self._may("qualifier", cs):
+                return self._hold("qualifier", cs)
             r = self.pipe.qualify(name)
             cs.stage = "qualifying"
             self.report.actions.append(f"{name}: qualified {r.qualified} of {r.assessed} leads")
@@ -711,6 +804,8 @@ class Autopilot:
             return True
         if not s.versions("sequence", name):
             if ready >= MIN_READY_FOR_COPY or (ready and not can_grow):
+                if not self._may("copywriter", cs):
+                    return self._hold("copywriter", cs)
                 words, cs.pending_copy = cs.pending_copy, ""
                 r = self.pipe.write_copy(name, feedback=f"From the team: {words}" if words else "")
                 cs.stage = "emails_written"
@@ -722,6 +817,8 @@ class Autopilot:
             return self._gate(name, cs, "sequence")
         else:
             if counts.get("qualified") and not cs.stop_reason:
+                if not self._may("researcher", cs):
+                    return self._hold("researcher", cs)
                 r = self.pipe.research(name, max_accounts=cfg.research_accounts_per_run,
                                        stop_share=RESEARCH_STOP_SHARE)
                 cs.stage = "researching"
@@ -745,6 +842,8 @@ class Autopilot:
             if "INSTANTLY_API_KEY" in self.missing:
                 self._wait(cs, "an Instantly API key on the GTM Engine page to verify emails")
                 return None
+            if not self._may("list_builder", cs):
+                return self._hold("list_builder", cs)
             self._set_deadline()
             r = self.pipe.build_list(name, min(cfg.list_batch, cfg.leads_per_campaign - pool))
             cs.stage = "building_list"
@@ -811,9 +910,9 @@ class Autopilot:
 
     def _launch(self, name: str, cs: CampaignState):
         cfg = self.cfg
-        if not cfg.auto_launch:
-            self._wait(cs, "a person to launch (auto launch is off)")
-            return None
+        told = "operator" in cs.go
+        if not self._may("operator", cs):
+            return self._hold("operator", cs)
         if self._sender() is None:
             self._wait(cs, "an Instantly API key on the GTM Engine page to launch")
             return None
@@ -831,14 +930,14 @@ class Autopilot:
         if rec.get("paused_reason"):               # the Guardian paused it: only a person restarts it
             self._wait(cs, "a person to check this campaign: the Guardian paused it")
             return None
-        r = self.pipe.launch(name, activate=cfg.auto_activate and rec.get("status") != "active")
+        r = self.pipe.launch(name, activate=(cfg.auto_activate or told) and rec.get("status") != "active")
         live = r.activated or rec.get("status") == "active"
         cs.stage = "live" if live else "launched_paused"
         if r.uploaded or r.activated:
             self.report.actions.append(f"{name}: uploaded {r.uploaded} leads to Instantly"
                                        + (" and started sending" if r.activated else ""))
         if not live:
-            self._wait(cs, "a person to start sending in Instantly (auto activate is off)")
+            self._wait(cs, "a person to tell @Operator to start sending in the chat (it asks before sending)")
         return None
 
     def _sender_match(self) -> str:

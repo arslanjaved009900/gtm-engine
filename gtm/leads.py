@@ -8,12 +8,22 @@ change is also recorded in the event log.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+log = logging.getLogger(__name__)
+
+
+def jsonl_lines(text: str) -> list[str]:
+    """The records of a .jsonl file. Split on newlines only: str.splitlines() also splits on
+    characters such as U+2028 (line separator), which JSON keeps unescaped inside strings, so a
+    website or reply quoting one would cut a record in two."""
+    return [line for line in text.split("\n") if line.strip()]
 
 Status = Literal["found", "no_email", "enriched", "verified", "rejected", "qualified", "researched", "uploaded"]
 Verification = Literal["", "verified", "catch_all", "invalid", "risky", "pending", "unknown"]
@@ -65,7 +75,13 @@ class LeadStore:
     def load(self) -> list[Lead]:
         if not self.path.exists():
             return []
-        return [Lead.model_validate_json(line) for line in self.path.read_text().splitlines() if line.strip()]
+        leads = []
+        for line in jsonl_lines(self.path.read_text()):
+            try:
+                leads.append(Lead.model_validate_json(line))
+            except ValidationError as exc:              # one damaged record must not stop the campaign
+                log.warning("Skipping an unreadable lead in %s: %s", self.path, str(exc)[:200])
+        return leads
 
     def save(self, leads: list[Lead]) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
