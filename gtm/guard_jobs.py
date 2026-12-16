@@ -62,6 +62,13 @@ def live_campaigns(store: ClientStore) -> list[str]:
 
 
 def _default_sender(client: str):
+    from gtm.providers.factory import native_sender, sender_mode
+    if sender_mode(client) == "native":
+        from gtm.config import Settings
+        sender = native_sender(client, Settings())
+        if sender is None:
+            raise ValueError(f"Set MAILBOXES_{client.upper().replace('-', '_')} for the native sender.")
+        return sender
     from gtm.providers.instantly import Instantly
     return Instantly(secret("INSTANTLY_API_KEY", client))   # one Instantly workspace per client
 

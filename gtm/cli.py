@@ -403,6 +403,23 @@ def cmd_meeting(args, settings: Settings) -> None:
     print(f"{args.email}: {args.outcome}")
 
 
+def cmd_send_worker(args, settings: Settings) -> None:
+    """Our own sender: read replies and bounces, then send what is due, every --interval seconds."""
+    import time as _time
+
+    from gtm.providers.factory import native_sender
+    sender = native_sender(args.client, settings)
+    if sender is None:
+        raise SystemExit(f"Set MAILBOXES_{args.client.upper().replace('-', '_')} (a JSON list of mailboxes).")
+    while True:
+        counts = sender.tick()
+        logging.getLogger("gtm.send_worker").info("send-worker %s: %s", args.client, counts)
+        if args.once:
+            print(counts)
+            return
+        _time.sleep(args.interval)
+
+
 def cmd_plan(args, settings: Settings) -> None:
     ap = _autopilot(args, settings)
     ap.cfg = ap.cfg.model_copy(update={"enabled": True, "max_active_campaigns": len(ap.active()) + args.count})
@@ -535,6 +552,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("client")
     s.add_argument("--once", action="store_true", help="Run even if autopilot.json has enabled: false.")
     s.set_defaults(func=cmd_autopilot)
+    s = sub.add_parser("send-worker", help="Native sender: send due emails and read replies, in a loop.")
+    s.add_argument("client"); s.add_argument("--once", action="store_true")
+    s.add_argument("--interval", type=int, default=60); s.set_defaults(func=cmd_send_worker)
     s = sub.add_parser("pipeline", help="Deals by stage and the next actions due.")
     s.add_argument("client"); s.set_defaults(func=cmd_pipeline)
     s = sub.add_parser("meeting", help="Record how a booked meeting went.")
