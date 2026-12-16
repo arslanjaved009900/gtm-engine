@@ -190,13 +190,14 @@ def run_step(job: dict, store: ClientStore, pipe) -> str:
     if command in ("autopilot", "plan"):
         from gtm.autopilot import Autopilot, load_settings
         cfg = load_settings(store)
+        credit_usd_left = job.get("credit_usd_left")      # the customer's credits, as USD of cost
         if command == "plan":
             cfg = cfg.model_copy(update={"enabled": True})
-            ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []))
+            ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []), credit_usd_left=credit_usd_left)
             ap.plan()
             ap._save()
             return ap.report.note()
-        ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []))
+        ap = Autopilot(pipe, cfg, getattr(pipe, "missing_keys", []), credit_usd_left=credit_usd_left)
         report = ap.run()
         for name in ap.campaigns():                    # readable vN.md for the page
             for doc in ("campaign_icp", "sequence"):
@@ -329,19 +330,38 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         return ok
 
 
+def apply_budget(job: dict, budget: dict | None, call: Callable[..., dict]) -> bool:
+    """Attach what the customer's credits still cover to the job. A client that may not run
+    (out of credits, over a cap, suspended) has its job stopped with the reason. No budget
+    (an older gateway, or an agency client) leaves the engine's own spending limits in charge."""
+    if not budget:
+        return True
+    if budget.get("allowed") is False:
+        call("finish", job=job["id"], ok=False, log="Not started: " + (budget.get("reason") or "no credits left."))
+        log.info("Job %s not started: %s", job["id"], budget.get("reason"))
+        return False
+    if budget.get("usd_left") is not None:
+        job["credit_usd_left"] = float(budget["usd_left"])
+    return True
+
+
 def main() -> None:
     from gtm.worker_env import call
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    log.info("Running queued jobs for %s.", os.environ.get("GTM_TARGET") or "this project")
     import time
     started = time.monotonic()
     for _ in range(MAX_JOBS):
         if time.monotonic() - started > RUN_MINUTES * 60:   # leave room before the workflow's limit
             log.info("Time is up for this run; the next run picks up what is left.")
             return
-        job = call("next_job").get("job")
+        claimed = call("next_job")
+        job = claimed.get("job")
         if not job:
             log.info("No more queued jobs.")
             return
+        if not apply_budget(job, claimed.get("budget"), call):
+            continue
         process(job, call)
 
 

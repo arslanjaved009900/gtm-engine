@@ -152,3 +152,22 @@ def test_checkpoint_pushes_only_new_changes(tmp_path):
     assert cp.flush() == 0                                   # already sent
     (tmp_path / "acme" / "b.jsonl").write_text("xy")
     assert cp.flush() == 1 and pushed[-1][0]["content"] == "xy"
+
+
+def test_budget_stops_a_client_that_may_not_run():
+    calls = []
+    job = {"id": 7, "client": "acme", "command": "autopilot"}
+    ok = jobs.apply_budget(job, {"allowed": False, "reason": "Out of credits. Buy credits to continue."},
+                           lambda action, **kw: calls.append((action, kw)) or {})
+    assert ok is False
+    assert calls == [("finish", {"job": 7, "ok": False, "log": "Not started: Out of credits. Buy credits to continue."})]
+
+
+def test_budget_passes_the_dollar_limit_to_the_job():
+    job = {"id": 8, "client": "acme", "command": "autopilot"}
+    assert jobs.apply_budget(job, {"allowed": True, "credits_left": 900, "usd_left": 3.0}, lambda *a, **k: {})
+    assert job["credit_usd_left"] == 3.0
+    agency = {"id": 9, "client": "yurocket-b2b", "command": "autopilot"}
+    assert jobs.apply_budget(agency, {"allowed": True, "credits_left": None, "usd_left": None}, lambda *a, **k: {})
+    assert jobs.apply_budget(agency, None, lambda *a, **k: {})   # an older gateway sends no budget
+    assert "credit_usd_left" not in agency

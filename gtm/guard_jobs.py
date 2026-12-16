@@ -123,7 +123,10 @@ def run(clients: list[str], call: Callable[..., dict],
 def main() -> None:
     from gtm.worker_env import call
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    clients = clients_to_watch(os.environ.get("GTM_GUARD_CLIENTS"))
+    wanted = os.environ.get("GTM_GUARD_CLIENTS")
+    # "auto": every client of this project (Layveo customers come and go; nobody lists them by hand).
+    clients = (clients_to_watch(",".join(call("clients").get("clients") or []))
+               if (wanted or "").strip().lower() == "auto" else clients_to_watch(wanted))
     if not clients:
         print("No clients to watch: set the GTM_GUARD_CLIENTS repository variable.")
         return

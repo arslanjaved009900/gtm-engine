@@ -4,6 +4,8 @@
 # 0.1% complaint rate and pauses it at 3% or 0.3%. Only a person can raise the limit again.
 # A paused or slowed campaign shows as a warning on the run; a failed check fails the run, and
 # GitHub emails the repository owner.
+# Layveo is checked too: there every client with a folder is watched ("auto"), since customers
+# come and go. The check costs no credits, so it keeps protecting clients that are out of credits.
 # Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
 name: Bounce check
 
@@ -22,16 +24,35 @@ concurrency:
 
 jobs:
   guard:
+    name: guard (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: yurocket
+            worker: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+            clients: ${{ vars.GTM_GUARD_CLIENTS }}
+          - target: layveo
+            worker: https://eitfwtnsuvuxqivvgvou.supabase.co/functions/v1/gtm-engine-worker
+            clients: auto
     env:
-      GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
-      GTM_GUARD_CLIENTS: ${{ vars.GTM_GUARD_CLIENTS }}
+      GTM_TARGET: ${{ matrix.target }}
+      GTM_WORKER_URL: ${{ matrix.worker }}
+      GTM_GUARD_CLIENTS: ${{ matrix.clients }}
     steps:
       - name: Anything to watch?
         id: peek
         run: |
-          if [ -z "$GTM_GUARD_CLIENTS" ]; then
+          if [ "$GTM_GUARD_CLIENTS" = "auto" ]; then
+            token=$(curl -sf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gtm-engine-worker" | jq -r .value)
+            count=$(curl -sf -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              -d '{"action":"clients"}' "$GTM_WORKER_URL" | jq -r '.clients | length')
+            echo "Clients with a folder: ${count:-0}"
+            if [ "${count:-0}" = "0" ]; then echo "watch=no" >> "$GITHUB_OUTPUT"; else echo "watch=yes" >> "$GITHUB_OUTPUT"; fi
+          elif [ -z "$GTM_GUARD_CLIENTS" ]; then
             echo "No clients to watch: set the GTM_GUARD_CLIENTS repository variable."
             echo "watch=no" >> "$GITHUB_OUTPUT"
           else
