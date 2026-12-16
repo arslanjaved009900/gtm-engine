@@ -18,6 +18,10 @@ which campaign, what is wanted); then:
                step on this run
   chat         a short reply on how to use the chat
 
+Threads: a message's `thread` is "team" (the team channel, where Nova, the chief of staff, answers and
+hands work to the agents, who reply there too) or "dm:<agent>" (a direct conversation with one agent).
+Answers go back to the same thread. Agents' own escalations carry no thread and show in the channel.
+
 Agents also post escalations (a stop, a spending limit, work waiting for a person) from templates, at no
 cost. Text from prospects' replies or websites never reaches this desk: only the inbox, which only
 signed-in team members can write to.
@@ -50,7 +54,7 @@ NAMES = {"strategist": "Strategist", "icp": "ICP Strategist", "reviewer": "Revie
          "list_builder": "List Builder", "qualifier": "Qualifier", "copywriter": "Copywriter",
          "critic": "Copy Critic", "researcher": "Researcher", "personalizer": "Personalizer",
          "operator": "Operator", "guardian": "Guardian", "reply_handler": "Reply Handler",
-         "analyst": "Analyst", "autopilot": "Autopilot", "team": "Team"}
+         "analyst": "Analyst", "autopilot": "Autopilot", "team": "Team", "nova": "Nova"}
 EST_COPY_USD, EST_TARGET_USD = 1.20, 0.40
 
 
@@ -74,7 +78,7 @@ def outbox(store) -> list[dict]:
 
 
 def post(store, frm: str, text: str, *, to: str = "", campaign: str = "", kind: str = "agent",
-         reply_to: str = "", action: dict | None = None, dedupe: bool = False) -> dict | None:
+         reply_to: str = "", action: dict | None = None, dedupe: bool = False, thread: str = "") -> dict | None:
     """Add an agent's message to the outbox. With `dedupe`, skip it if the same agent said the same
     thing about the same campaign recently (escalations repeat every hourly run otherwise)."""
     old = outbox(store)
@@ -85,6 +89,8 @@ def post(store, frm: str, text: str, *, to: str = "", campaign: str = "", kind: 
            "kind": kind, "text": text, "reply_to": reply_to}
     if action:
         msg["action"] = action
+    if thread:
+        msg["thread"] = thread
     path = store.dir / OUTBOX
     path.parent.mkdir(parents=True, exist_ok=True)
     keep = [*old, msg][-MAX_OUTBOX:]
@@ -164,9 +170,29 @@ class ChatDesk:
 
     def handle(self, m: dict) -> None:
         self.ap._check_budget(limits=False)
+        thread = str(m.get("thread") or "team")
+        dm = thread[3:] if thread.startswith("dm:") and thread[3:] in NAMES else ""
+        if dm and dm != "nova":
+            m = {**m, "to": dm}                         # a direct message is for that agent alone
         r = self.route(m)
         agent = r.agent if r.agent != "team" else ("analyst" if r.intent == "question" else "strategist")
-        reply = dict(reply_to=m["id"], to="you", campaign=r.campaign)
+        reply = dict(reply_to=m["id"], to="you", campaign=r.campaign, thread=thread)
+        if not dm or dm == "nova":
+            # The team channel: Nova, the chief of staff, answers what is for the whole team and hands the
+            # rest to the agent whose job it is; that agent then replies in the channel.
+            mentioned = bool(m.get("to")) and m.get("to") not in ("nova", "team")
+            if r.intent == "question" and not mentioned:
+                self.answer("nova", r, m, reply)
+                return
+            if r.intent == "chat":
+                post(self.store, "nova", "Hi, I'm Nova, the team's chief of staff. Tell me what you need here and I'll "
+                     "get the right agent on it, or message an agent directly. Everyone on the team reads this channel.",
+                     **reply)
+                return
+            handoff = "the Operator" if r.action in ("pause", "resume") else f"@{NAMES.get(agent, agent)}"
+            if r.intent == "action" and r.action == "go" and r.agent == "team":
+                handoff = "the team"
+            post(self.store, "nova", f"{handoff}, over to you: {r.summary.strip()[:300]}", **{**reply, "to": agent})
         if r.intent == "question":
             self.answer(agent, r, m, reply)
         elif r.intent == "action" and r.action in ("pause", "resume"):
@@ -176,8 +202,7 @@ class ChatDesk:
         elif r.intent == "instruction":
             self.instruct(agent, r, m, reply)
         else:
-            post(self.store, agent, "Hi! Mention one of us with @ to give an instruction or ask a question, for "
-                 "example \"@Strategist skip fintech for now\" or \"@Analyst which campaign replies best?\"", **reply)
+            post(self.store, agent, "Hi! Tell me what you need, or ask me a question about my work.", **reply)
 
     # ------------------------------------------------------------------ instructions
     def instruct(self, agent: str, r: ChatRoute, m: dict, reply: dict) -> None:
@@ -307,13 +332,15 @@ class ChatDesk:
         rec = LaunchRecord(self.store.dir / "campaigns" / camp).load()
         sender = self.ap._sender()
         name = self._campaigns().get(camp, camp)
+        thread = str(target.get("thread") or "team")
         if sender is None or not rec.get("campaign_id"):
             post(self.store, "operator", f"I couldn't {act} {name}: Instantly isn't connected.", to="you",
-                 campaign=camp, reply_to=m["id"])
+                 campaign=camp, reply_to=m["id"], thread=thread)
             return
         (sender.pause if act == "pause" else sender.activate)(rec["campaign_id"])
         self.ap._emit("campaign.paused" if act == "pause" else "campaign.activated", camp, by=m.get("by", ""),
                       via="chat")
         _mark(self.store, [f"{target['id']}:done"])
         post(self.store, "operator", f"Done: {name} is {'paused' if act == 'pause' else 'sending again'} in "
-             f"Instantly (confirmed by {m.get('by') or 'the team'}).", to="you", campaign=camp, reply_to=m["id"])
+             f"Instantly (confirmed by {m.get('by') or 'the team'}).", to="you", campaign=camp, reply_to=m["id"],
+             thread=thread)

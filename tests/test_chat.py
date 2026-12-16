@@ -133,4 +133,34 @@ def test_chat_runs_first_in_every_autopilot_run(client, settings):
     say(client, {"text": "hello team"})
     Autopilot(make_pipe(client, settings, llm), cfg()).run()
     assert llm.calls[0][0] == "ChatRoute"
-    assert outbox(client)[-1]["text"].startswith("Hi! Mention one of us")
+    assert outbox(client)[-1]["text"].startswith("Hi, I'm Nova") and outbox(client)[-1]["thread"] == "team"
+
+
+def test_nova_hands_team_channel_work_to_the_right_agent(client, settings):
+    llm = FakeLLM({"ChatRoute": [route("strategist", "instruction")]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    say(client, {"text": "No fintech for now", "thread": "team"})
+    ChatDesk(ap).run()
+    nova, agent = outbox(client)[-2:]
+    assert nova["from"] == "nova" and nova["to"] == "strategist" and "@Strategist, over to you" in nova["text"]
+    assert agent["from"] == "strategist" and agent["thread"] == "team" and agent["reply_to"] == "u0"
+
+
+def test_nova_answers_team_questions_herself(client, settings):
+    llm = FakeLLM({"ChatRoute": [route("analyst", "question")], "ChatAnswer": [ChatAnswer(answer="All quiet.")]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    say(client, {"text": "how are we doing?"})                 # no thread: the team channel
+    ChatDesk(ap).run()
+    last = outbox(client)[-1]
+    assert (last["from"], last["text"], last["thread"]) == ("nova", "All quiet.", "team")
+    assert "Nova" in [p for name, p in llm.calls if name == "ChatAnswer"][0]
+
+
+def test_a_direct_message_goes_to_that_agent_alone(client, settings):
+    llm = FakeLLM({"ChatRoute": [route("analyst", "question")], "ChatAnswer": [ChatAnswer(answer="Two live.")]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    say(client, {"text": "how many campaigns are live?", "thread": "dm:copywriter"})
+    ChatDesk(ap).run()
+    out = outbox(client)
+    assert [m["from"] for m in out] == ["copywriter"]            # no Nova in a direct message
+    assert out[0]["thread"] == "dm:copywriter" and out[0]["text"] == "Two live."
