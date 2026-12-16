@@ -62,7 +62,24 @@ def test_intake_job_pushes_brain_review_and_status(brain):
     assert gw.finished == [{"job": 1, "ok": True,
                             "log": "Business profile version 1 is ready to review. Claude cost about $0.42."}]
     assert gw.spend == [{"client": "acme", "campaign": "", "job_id": 1, "source": "claude",
-                         "usd": 0.42, "detail": "intake"}]
+                         "item": "", "usd": 0.42, "detail": "intake"}]
+
+
+def test_spend_is_reported_per_model_and_per_treg_action():
+    from collections import Counter
+    from types import SimpleNamespace as NS
+    llm = NS(cost_usd=0.5, cost_by_task=Counter({"Assessments/claude-haiku-5-5": 0.05,
+                                                  "Personalization/claude-sonnet-5-5": 0.2,
+                                                  "Review/claude-sonnet-5-5": 0.15}))
+    assert jobs._claude_items(llm) == pytest.approx({"claude-haiku-5-5": 0.05, "claude-sonnet-5-5": 0.35, "": 0.1})
+    pipe = NS(providers=NS(source=NS(spent_micro=1_200_000), companies=None,
+                           enrichers=[NS(spent_micro=300_000), NS(spent_micro=0)]))
+    assert jobs._treg_items(pipe) == {"people_search": 1.2, "email_find": 0.3}
+    rows = jobs._spend_rows({"id": 7, "command": "autopilot", "campaign": "c1"}, "acme", "treg", jobs._treg_items(pipe))
+    assert rows == [{"client": "acme", "campaign": "c1", "job_id": 7, "source": "treg", "item": "email_find",
+                     "usd": 0.3, "detail": "autopilot"},
+                    {"client": "acme", "campaign": "c1", "job_id": 7, "source": "treg", "item": "people_search",
+                     "usd": 1.2, "detail": "autopilot"}]
 
 
 def test_gate_failure_is_reported_in_plain_words(brain):
