@@ -44,6 +44,7 @@ from gtm.agents.critic import judge
 from gtm.agents.replies import handle_replies, write_follow_up
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
+from gtm.knowledge import Knowledge
 from gtm.booking import BookingRules, MeetingBook, Slot, calendar_from_env, find_slots, mentions_times
 from gtm.crm import Pipeline as Deals
 from gtm.followups import FollowUps, referral_lead
@@ -455,6 +456,7 @@ class Autopilot:
             return
         brain = self.store.load("brain", BusinessBrain)
         cal = self._booking_state(brain)
+        kb = Knowledge(self.store.dir)
         for name, rec in self.live_campaigns():
             leads_by_email = {lead.email.lower(): lead for lead in
                               LeadStore(self.store.dir / "campaigns" / name).load() if lead.email}
@@ -474,8 +476,11 @@ class Autopilot:
                     lead = leads_by_email.get(email)
                     context, slots = self._calendar_for(cal, email, zone_for(lead.location) if lead else None)
                     shown[r["id"]] = slots
-                    items.append({"reply_id": r["id"], "from": r["from"], "subject": r["subject"],
-                                  "text": r["text"], "calendar": context})
+                    item = {"reply_id": r["id"], "from": r["from"], "subject": r["subject"],
+                            "text": r["text"], "calendar": context}
+                    if kb:
+                        item["knowledge"] = kb.search(f"{r['subject']}\n{r['text']}")
+                    items.append(item)
                 decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain, items).decisions
                 by_id = {d.reply_id: d for d in decisions}
                 with path.open("a") as f:
@@ -487,6 +492,11 @@ class Autopilot:
                         row = self._act_on_reply(name, rec, r, d, leads_by_email)
                         if note:
                             row["booking"] = note
+                        if d.unanswered_question.strip():
+                            row["unanswered_question"] = d.unanswered_question.strip()
+                            if kb.log_unanswered(d.unanswered_question, r["from"], name):
+                                self.report.waiting.append(
+                                    f"the client to answer in knowledge/unanswered.md: {d.unanswered_question.strip()}")
                         f.write(json.dumps(row) + "\n")
 
     # ------------------------------------------------------------------ 1b. calendar

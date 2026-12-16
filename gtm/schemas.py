@@ -348,6 +348,8 @@ class ReplyDecision(BaseModel):
                                                     "reply's calendar.free_slots; empty when the answer offers none.")
     book_slot_id: str = Field(description="slot_id from calendar.offered_before or calendar.free_slots that the "
                                           "lead clearly accepted or asked for; empty otherwise.")
+    unanswered_question: str = Field(description="The lead's question, in one line, when neither the business "
+                                                 "brain nor the reply's knowledge passages answer it; empty otherwise.")
 
 
 class ReplyDecisions(BaseModel):

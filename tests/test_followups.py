@@ -18,7 +18,7 @@ def decision(**kw) -> ReplyDecision:
     return ReplyDecision(**{"reply_id": "r1", "category": "not_now", "summary": "try me in a month",
                             "answer": "Of course, I will check back then.\n\nDana", "needs_human": False,
                             "follow_up_days": 30, "referred_contact": "", "offered_slot_ids": [],
-                            "book_slot_id": "", **kw})
+                            "book_slot_id": "", "unanswered_question": "", **kw})
 
 
 def test_parse_referral():

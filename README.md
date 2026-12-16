@@ -174,6 +174,8 @@ gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancell
 
 **Follow-ups** (`"follow_ups": true`, the default). A "not now" gets a check-in on the date the lead gave; a no-show gets a reschedule note; a referral ("talk to Sam, sam@acme.com") becomes a new lead, checked against suppression and existing leads. Follow-ups are written by the `follow_up` skill and obey `reply_mode` like replies do. They are kept in `followups.json`.
 
+**Knowledge centre.** Put the client's own documents as `.md` or `.txt` files in `knowledge/` in the client folder: FAQ, pricing rules, security answers, integrations, case studies. For each reply the Reply Handler gets the few most relevant passages (BM25 search, no outside service) next to the business brain, and answers only from those two. A question neither covers becomes a draft for a person and is added once to `knowledge/unanswered.md`; when the client writes the answer into any file there, every later lead gets it.
+
 **Our own sender** (instead of Instantly). Set `GTM_SENDER=native` (or `GTM_SENDER_<CLIENT>=native`) and give the inboxes as JSON in `MAILBOXES` (or `MAILBOXES_<CLIENT>`):
 
 ```json

@@ -118,7 +118,7 @@ class FakeCalendar:
 def decision(**kw) -> ReplyDecision:
     return ReplyDecision(**{"reply_id": "r1", "category": "interested", "summary": "wants to talk",
                             "answer": "Great.\n\nDana", "needs_human": False, "follow_up_days": 0,
-                            "referred_contact": "", "offered_slot_ids": [], "book_slot_id": "", **kw})
+                            "referred_contact": "", "offered_slot_ids": [], "book_slot_id": "", "unanswered_question": "", **kw})
 
 
 def _ap(client, settings, llm, sender, calendar, **kw):
