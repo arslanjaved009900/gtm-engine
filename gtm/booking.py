@@ -1,0 +1,310 @@
+"""Meeting booking: real free slots from the client's calendar, and the booking itself.
+
+The Reply Handler never invents a time. When a calendar is connected (`booking` in autopilot.json
+plus the calendar keys), each run reads the host's busy times, offers a few free slots that fall in
+working hours for both sides, and books the slot a prospect accepts: a calendar event that invites
+the prospect, with a video link. Without a calendar, any reply that proposes times waits for a person.
+
+Calendars:
+- Google: OAuth refresh token for the host's account (GOOGLE_CALENDAR_CLIENT_ID, _CLIENT_SECRET,
+  _REFRESH_TOKEN; each can be per client with the _<CLIENT> suffix). Free/busy plus events.insert with a
+  Meet link; Google emails the invite.
+- Microsoft 365: MS_CALENDAR_CLIENT_ID, _CLIENT_SECRET, _REFRESH_TOKEN, _TENANT (default "common").
+  getSchedule plus a Teams meeting; Outlook emails the invite.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Protocol
+from zoneinfo import ZoneInfo
+
+import httpx2 as httpx
+from pydantic import BaseModel, Field
+
+from gtm.leads import now
+from gtm.providers.base import ProviderError
+
+UTC = timezone.utc
+
+
+class BookingRules(BaseModel):
+    """`booking` in autopilot.json."""
+    enabled: bool = False
+    calendar: str = Field("google", description="'google' or 'microsoft'.")
+    calendar_id: str = "primary"
+    host_timezone: str = "America/New_York"
+    working_hours: str = "09:00-17:00"
+    working_days: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4], description="0 = Monday.")
+    meeting_minutes: int = 0                  # 0: the business profile's meeting length (or 30)
+    buffer_minutes: int = 15
+    min_notice_hours: int = 18
+    days_ahead: int = 8
+    max_meetings_per_day: int = 4
+    offer_count: int = 3
+    lead_hours: str = "08:30-18:00"           # a slot must also fall in these hours where the lead is
+    title: str = ""                           # default: "<meeting type>: <company> <> <lead company>"
+    hold_offers_hours: int = 72               # an offered slot stays bookable this long
+
+
+@dataclass
+class Slot:
+    start: datetime          # UTC
+    end: datetime
+
+    @property
+    def id(self) -> str:
+        return self.start.strftime("%Y%m%dT%H%MZ")
+
+    def label(self, tz: str) -> str:
+        local = self.start.astimezone(ZoneInfo(tz))
+        return f"{local:%a %-d %b}, {local:%-I:%M %p} {_tz_short(tz, local)}"
+
+
+def _tz_short(tz: str, at: datetime) -> str:
+    name = at.astimezone(ZoneInfo(tz)).tzname() or tz
+    return name if not name.startswith(("+", "-")) else tz.split("/")[-1].replace("_", " ") + " time"
+
+
+def _hm(s: str) -> time:
+    h, m = s.split(":")
+    return time(int(h), int(m))
+
+
+def _overlaps(a0: datetime, a1: datetime, b0: datetime, b1: datetime) -> bool:
+    return a0 < b1 and b0 < a1
+
+
+def find_slots(busy: list[tuple[datetime, datetime]], rules: BookingRules, *, now_at: datetime,
+               minutes: int, lead_tz: str | None = None, count: int | None = None,
+               step_minutes: int = 30) -> list[Slot]:
+    """Free slots in the host's working hours, clear of busy times by the buffer, at least the minimum
+    notice ahead, no more than max_meetings_per_day on a day, and inside the lead's own hours when their
+    zone is known. Spread across days: at most one offered slot per day until the days run out."""
+    host = ZoneInfo(rules.host_timezone)
+    lead = ZoneInfo(lead_tz) if lead_tz else None
+    buf = timedelta(minutes=rules.buffer_minutes)
+    earliest = now_at + timedelta(hours=rules.min_notice_hours)
+    want = count or rules.offer_count
+    by_day: dict[date, list[Slot]] = {}
+    start_day = now_at.astimezone(host).date()
+    for offset in range(rules.days_ahead + 1):
+        day = start_day + timedelta(days=offset)
+        if day.weekday() not in rules.working_days:
+            continue
+        day_busy = [(b0, b1) for b0, b1 in busy if b0.astimezone(host).date() == day]
+        if len(day_busy) >= rules.max_meetings_per_day:
+            continue
+        h0, h1 = (_hm(x.strip()) for x in rules.working_hours.split("-"))
+        t = datetime.combine(day, h0, tzinfo=host)
+        stop = datetime.combine(day, h1, tzinfo=host)
+        while t + timedelta(minutes=minutes) <= stop:
+            s0, s1 = t.astimezone(UTC), (t + timedelta(minutes=minutes)).astimezone(UTC)
+            t += timedelta(minutes=step_minutes)
+            if s0 < earliest:
+                continue
+            if any(_overlaps(s0 - buf, s1 + buf, b0, b1) for b0, b1 in busy):
+                continue
+            if lead is not None:
+                l0, l1 = (_hm(x.strip()) for x in rules.lead_hours.split("-"))
+                ls, le = s0.astimezone(lead), s1.astimezone(lead)
+                if ls.weekday() >= 5 or ls.time() < l0 or le.time() > l1 or le.date() != ls.date():
+                    continue
+            by_day.setdefault(day, []).append(Slot(s0, s1))
+    days = sorted(by_day)
+    # One per day first (morning and afternoon alternate so people get a choice), then fill up.
+    out: list[Slot] = []
+    for i, d in enumerate(days):
+        options = by_day[d]
+        out.append(options[0] if i % 2 == 0 else options[len(options) // 2])
+        if len(out) == want:
+            return out
+    rest = [s for d in days for s in by_day[d] if s not in out]
+    return (out + rest)[:want]
+
+
+# --------------------------------------------------------------------------- calendars
+class Calendar(Protocol):
+    def busy(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]: ...
+
+    def book(self, slot: Slot, *, title: str, description: str, attendee: str) -> dict: ...
+
+
+def _ts(s: str) -> datetime:
+    """ISO time from any calendar API: 'Z' or an offset, any fraction of a second (Graph sends 7 digits),
+    no zone meaning UTC (Graph's getSchedule answers in the UTC we ask for)."""
+    s = re.sub(r"\.\d+", "", s.strip()).replace("Z", "+00:00")
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+class _OAuth:
+    def __init__(self, token_url: str, client_id: str, client_secret: str, refresh_token: str,
+                 http: httpx.Client | None = None, scope: str = ""):
+        self.token_url, self.client_id, self.client_secret = token_url, client_id, client_secret
+        self.refresh_token, self.scope = refresh_token, scope
+        self.http = http or httpx.Client(timeout=30)
+        self._token, self._exp = "", datetime.min.replace(tzinfo=UTC)
+
+    def token(self) -> str:
+        if self._token and datetime.now(UTC) < self._exp:
+            return self._token
+        data = {"grant_type": "refresh_token", "refresh_token": self.refresh_token,
+                "client_id": self.client_id, "client_secret": self.client_secret,
+                **({"scope": self.scope} if self.scope else {})}
+        r = self.http.post(self.token_url, data=data)
+        if r.status_code >= 400:
+            raise ProviderError(f"Calendar sign-in failed ({r.status_code}): {r.text[:200]}")
+        body = r.json()
+        self._token = body["access_token"]
+        self._exp = datetime.now(UTC) + timedelta(seconds=int(body.get("expires_in", 3600)) - 120)
+        return self._token
+
+    def call(self, method: str, url: str, **kw) -> dict:
+        r = self.http.request(method, url, headers={"Authorization": f"Bearer {self.token()}"}, **kw)
+        if r.status_code >= 400:
+            raise ProviderError(f"Calendar {method} {url.split('?')[0]} failed ({r.status_code}): {r.text[:300]}")
+        return r.json() if r.content else {}
+
+
+class GoogleCalendar:
+    API = "https://www.googleapis.com/calendar/v3"
+
+    def __init__(self, client_id: str, client_secret: str, refresh_token: str, calendar_id: str = "primary",
+                 http: httpx.Client | None = None):
+        self.auth = _OAuth("https://oauth2.googleapis.com/token", client_id, client_secret, refresh_token, http)
+        self.calendar_id = calendar_id
+
+    def busy(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+        data = self.auth.call("POST", f"{self.API}/freeBusy", json={
+            "timeMin": start.astimezone(UTC).isoformat(), "timeMax": end.astimezone(UTC).isoformat(),
+            "items": [{"id": self.calendar_id}]})
+        cal = (data.get("calendars") or {}).get(self.calendar_id) or {}
+        if cal.get("errors"):
+            raise ProviderError(f"Google free/busy: {cal['errors']}")
+        return [(_ts(b["start"]), _ts(b["end"])) for b in cal.get("busy") or []]
+
+    def book(self, slot: Slot, *, title: str, description: str, attendee: str) -> dict:
+        body = {"summary": title, "description": description,
+                "start": {"dateTime": slot.start.isoformat()}, "end": {"dateTime": slot.end.isoformat()},
+                "attendees": [{"email": attendee}],
+                "conferenceData": {"createRequest": {"requestId": f"gtm-{slot.id}-{abs(hash(attendee)) % 10**8}",
+                                                     "conferenceSolutionKey": {"type": "hangoutsMeet"}}}}
+        ev = self.auth.call("POST", f"{self.API}/calendars/{self.calendar_id}/events"
+                                    "?sendUpdates=all&conferenceDataVersion=1", json=body)
+        return {"event_id": ev.get("id", ""), "link": ev.get("hangoutLink") or ev.get("htmlLink", "")}
+
+
+class MicrosoftCalendar:
+    API = "https://graph.microsoft.com/v1.0"
+
+    def __init__(self, client_id: str, client_secret: str, refresh_token: str, tenant: str = "common",
+                 mailbox: str = "", http: httpx.Client | None = None):
+        self.auth = _OAuth(f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", client_id,
+                           client_secret, refresh_token, http,
+                           scope="offline_access Calendars.ReadWrite User.Read")
+        self.mailbox = mailbox
+
+    def _me(self) -> str:
+        return f"{self.API}/users/{self.mailbox}" if self.mailbox else f"{self.API}/me"
+
+    def busy(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+        who = self.mailbox or self.auth.call("GET", f"{self.API}/me").get("mail", "")
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        data = self.auth.call("POST", f"{self._me()}/calendar/getSchedule", json={
+            "schedules": [who], "availabilityViewInterval": 15,
+            "startTime": {"dateTime": start.astimezone(UTC).strftime(fmt), "timeZone": "UTC"},
+            "endTime": {"dateTime": end.astimezone(UTC).strftime(fmt), "timeZone": "UTC"}})
+        out = []
+        for sched in data.get("value") or []:
+            for item in sched.get("scheduleItems") or []:
+                if item.get("status") in ("free", "workingElsewhere"):
+                    continue
+                out.append((_ts(item["start"]["dateTime"]), _ts(item["end"]["dateTime"])))
+        return out
+
+    def book(self, slot: Slot, *, title: str, description: str, attendee: str) -> dict:
+        ev = self.auth.call("POST", f"{self._me()}/events", json={
+            "subject": title, "body": {"contentType": "text", "content": description},
+            "start": {"dateTime": slot.start.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"},
+            "end": {"dateTime": slot.end.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"},
+            "attendees": [{"emailAddress": {"address": attendee}, "type": "required"}],
+            "isOnlineMeeting": True, "onlineMeetingProvider": "teamsForBusiness"})
+        return {"event_id": ev.get("id", ""), "link": (ev.get("onlineMeeting") or {}).get("joinUrl")
+                or ev.get("webLink", "")}
+
+
+def calendar_from_env(rules: BookingRules, client: str) -> Calendar | None:
+    """The client's calendar, or None when its keys are not set."""
+    from gtm.config import secret
+
+    def get(name: str) -> str:
+        try:
+            return secret(name, client)
+        except ValueError:
+            return ""
+    if rules.calendar == "microsoft":
+        cid, cs, rt = (get(f"MS_CALENDAR_{k}") for k in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"))
+        if cid and cs and rt:
+            return MicrosoftCalendar(cid, cs, rt, tenant=get("MS_CALENDAR_TENANT") or "common",
+                                     mailbox=get("MS_CALENDAR_MAILBOX"))
+        return None
+    cid, cs, rt = (get(f"GOOGLE_CALENDAR_{k}") for k in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"))
+    return GoogleCalendar(cid, cs, rt, calendar_id=rules.calendar_id) if cid and cs and rt else None
+
+
+# --------------------------------------------------------------------------- offers and meetings
+TIME_RE = re.compile(r"\b(\d{1,2}(:\d{2})?\s?(am|pm|a\.m\.|p\.m\.)|\d{1,2}:\d{2})\b", re.I)
+
+
+def mentions_times(text: str) -> bool:
+    """True when an answer names clock times; used to stop invented slots when no calendar is connected."""
+    return bool(TIME_RE.search(text or ""))
+
+
+class MeetingBook:
+    """Offered slots per lead and the meetings booked: `meetings.json` in the client folder."""
+
+    def __init__(self, client_dir: Path):
+        self.path = client_dir / "meetings.json"
+        data = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.offers: dict[str, dict] = data.get("offers", {})
+        self.meetings: list[dict] = data.get("meetings", [])
+
+    def save(self) -> None:
+        self.path.write_text(json.dumps({"offers": self.offers, "meetings": self.meetings}, indent=2))
+
+    def offer(self, email: str, slots: list[Slot]) -> None:
+        self.offers[email.lower()] = {"at": now(), "slots": [{"id": s.id, "start": s.start.isoformat(),
+                                                              "end": s.end.isoformat()} for s in slots]}
+        self.save()
+
+    def offered(self, email: str, max_age_hours: int) -> list[Slot]:
+        o = self.offers.get(email.lower())
+        if not o:
+            return []
+        if datetime.fromisoformat(o["at"]) < datetime.now(UTC) - timedelta(hours=max_age_hours):
+            return []
+        return [Slot(_ts(s["start"]), _ts(s["end"])) for s in o["slots"]]
+
+    def booked(self, email: str) -> dict | None:
+        for m in reversed(self.meetings):
+            if m["email"] == email.lower() and m["status"] in ("booked", "rescheduled"):
+                return m
+        return None
+
+    def add(self, email: str, slot: Slot, info: dict, *, campaign: str, title: str) -> dict:
+        m = {"email": email.lower(), "campaign": campaign, "title": title, "start": slot.start.isoformat(),
+             "end": slot.end.isoformat(), "status": "booked", "booked_at": now(), **info}
+        self.meetings.append(m)
+        self.offers.pop(email.lower(), None)
+        self.save()
+        return m
+
+    def ended_unanswered(self, at: datetime) -> list[dict]:
+        """Booked meetings that have ended and still need 'did they show up?'."""
+        return [m for m in self.meetings if m["status"] == "booked" and _ts(m["end"]) <= at]

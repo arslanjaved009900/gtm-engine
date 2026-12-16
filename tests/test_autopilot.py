@@ -183,11 +183,11 @@ def test_replies_unsubscribe_answer_and_draft(client, settings, campaign_icp):
                                   reply(3, "We are being sued, who are you?", "lee@hooli.com")])
     decisions = ReplyDecisions(decisions=[
         ReplyDecision(reply_id="r1", category="unsubscribe", summary="stop", answer="", needs_human=False,
-                      follow_up_days=0, referred_contact=""),
+                      follow_up_days=0, referred_contact="", offered_slot_ids=[], book_slot_id=""),
         ReplyDecision(reply_id="r2", category="question", summary="how", answer="Happy to explain.\n\nDana",
-                      needs_human=False, follow_up_days=0, referred_contact=""),
+                      needs_human=False, follow_up_days=0, referred_contact="", offered_slot_ids=[], book_slot_id=""),
         ReplyDecision(reply_id="r3", category="objection", summary="legal", answer="Sorry for the trouble.",
-                      needs_human=True, follow_up_days=0, referred_contact="")])
+                      needs_human=True, follow_up_days=0, referred_contact="", offered_slot_ids=[], book_slot_id="")])
     llm = FakeLLM({"ReplyDecisions": [decisions]})
     ap = Autopilot(make_pipe(client, settings, llm, sender=sender), cfg(reply_mode="send"))
     ap.replies()
@@ -207,7 +207,7 @@ def test_draft_mode_never_sends(client, settings, campaign_icp):
     sender = ReplySender(replies=[reply(1, "Interested, send times")])
     llm = FakeLLM({"ReplyDecisions": [ReplyDecisions(decisions=[ReplyDecision(
         reply_id="r1", category="interested", summary="yes", answer="Great, Tuesday or Wednesday?",
-        needs_human=False, follow_up_days=0, referred_contact="")])]})
+        needs_human=False, follow_up_days=0, referred_contact="", offered_slot_ids=[], book_slot_id="")])]})
     r = Autopilot(make_pipe(client, settings, llm, sender=sender), cfg(reply_mode="draft"))
     r.replies()
     assert sender.sent == [] and sender.interest == [("pat@acme.com", "interested")]

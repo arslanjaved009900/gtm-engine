@@ -363,6 +363,46 @@ def _autopilot(args, settings: Settings):
     return Autopilot(pipe, load_settings(store), built.missing)
 
 
+def cmd_pipeline(args, settings: Settings) -> None:
+    """Deals by stage and the next actions that are due."""
+    from gtm.crm import Pipeline as Deals
+    deals = Deals(settings.data_dir / args.client)
+    summary = deals.summary()
+    print(f"{summary['deals']} deals; meetings booked in 7 days: {summary['meetings_booked_7d']}, "
+          f"held: {summary['meetings_held_7d']}")
+    for stage, n in summary["by_stage"].items():
+        if n:
+            print(f"  {stage:15} {n}")
+    for d in sorted(deals.due(), key=lambda d: d["next_action_at"]):
+        print(f"  due {d['next_action_at']}  {d['email']:35} {d['next_action']} ({d['owner']})")
+
+
+def cmd_meeting(args, settings: Settings) -> None:
+    """A person records how a booked meeting went: held, no-show or cancelled."""
+    from datetime import datetime, timezone
+
+    from gtm.booking import MeetingBook
+    from gtm.crm import Pipeline as Deals
+    from gtm.followups import FollowUps
+    client_dir = settings.data_dir / args.client
+    book, deals = MeetingBook(client_dir), Deals(client_dir)
+    m = next((m for m in reversed(book.meetings) if m["email"] == args.email.lower()), None)
+    if m is None:
+        raise SystemExit(f"No meeting booked with {args.email}.")
+    m.update(status=args.outcome, outcome_by=args.by, outcome_at=datetime.now(timezone.utc).isoformat())
+    book.save()
+    if args.outcome == "held":
+        deals.move(args.email, "meeting_held", f"held, recorded by {args.by}")
+        deals.set_next(args.email, "qualify the deal and plan the next step", None, owner="you")
+    elif args.outcome == "no-show":
+        deals.move(args.email, "interested", f"no-show, recorded by {args.by}", force=True)
+        FollowUps(client_dir).schedule(email=args.email, campaign=m.get("campaign", ""), days=0, kind="no_show",
+                                       reason=f"missed the meeting on {m['start']}")
+    else:
+        deals.move(args.email, "interested", f"cancelled, recorded by {args.by}", force=True)
+    print(f"{args.email}: {args.outcome}")
+
+
 def cmd_plan(args, settings: Settings) -> None:
     ap = _autopilot(args, settings)
     ap.cfg = ap.cfg.model_copy(update={"enabled": True, "max_active_campaigns": len(ap.active()) + args.count})
@@ -495,6 +535,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("client")
     s.add_argument("--once", action="store_true", help="Run even if autopilot.json has enabled: false.")
     s.set_defaults(func=cmd_autopilot)
+    s = sub.add_parser("pipeline", help="Deals by stage and the next actions due.")
+    s.add_argument("client"); s.set_defaults(func=cmd_pipeline)
+    s = sub.add_parser("meeting", help="Record how a booked meeting went.")
+    s.add_argument("client"); s.add_argument("email"); s.add_argument("outcome", choices=["held", "no-show", "cancelled"])
+    s.add_argument("--by", required=True); s.set_defaults(func=cmd_meeting)
     s = sub.add_parser("approve", help="Approve the latest version of a document (gates G1/G2).")
     s.add_argument("client"); s.add_argument("doc", choices=DOCS)
     s.add_argument("--campaign"); s.add_argument("--by", required=True)
