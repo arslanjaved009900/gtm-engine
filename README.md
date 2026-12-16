@@ -47,7 +47,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 
 Credentials: the easiest place to add them is the private **Settings → GTM Engine** page in the
-YuRocket app (`https://app.yurocket.com/settings/gtm-engine`, platform admins only). Keys saved there
+Layveo admin panel (`https://app.layveo.com/admin/keys`, named admins only). Keys saved there
 are stored encrypted in Supabase Vault. When running the CLI by hand, set them as environment variables:
 
 - Claude: on your own machine, `ant auth login` (Claude Console sign-in), or set `ANTHROPIC_API_KEY`.

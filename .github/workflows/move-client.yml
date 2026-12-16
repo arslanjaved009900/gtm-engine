@@ -1,0 +1,63 @@
+# One-time move of a client's engine folder (business profile, ideal customer, campaigns, autopilot
+# settings, chat) from the old YuRocket project to Layveo, where the engine now runs.
+# Read-only on YuRocket: it only pulls the files there. On Layveo it refuses to overwrite a folder
+# that already has files unless "overwrite" is ticked. Past job logs and cost history stay behind.
+# Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+name: Move a client to Layveo
+
+on:
+  workflow_dispatch:
+    inputs:
+      client:
+        description: Client folder to move
+        default: yurocket-b2b
+        required: true
+      overwrite:
+        description: Replace files the Layveo folder already has
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: run-jobs          # never while the engine is running jobs
+  cancel-in-progress: false
+
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FROM_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+      TO_URL: https://eitfwtnsuvuxqivvgvou.supabase.co/functions/v1/gtm-engine-worker
+      CLIENT: ${{ inputs.client }}
+      OVERWRITE: ${{ inputs.overwrite }}
+    steps:
+      - name: Copy the folder
+        run: |
+          set -euo pipefail
+          [[ "$CLIENT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "Bad client name"; exit 1; }
+          token=$(curl -sf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gtm-engine-worker" | jq -r .value)
+          call() { curl -sf -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data-binary @- "$1"; }
+          jq -n --arg c "$CLIENT" '{action:"pull", client:$c}' | call "$FROM_URL" > from.json
+          jq -n --arg c "$CLIENT" '{action:"pull", client:$c}' | call "$TO_URL" > to.json
+          have=$(jq '.files | length' from.json); there=$(jq '.files | length' to.json)
+          echo "YuRocket has $have files; Layveo has $there."
+          [ "$have" -gt 0 ] || { echo "Nothing to move."; exit 1; }
+          if [ "$there" -gt 0 ] && [ "$OVERWRITE" != "true" ]; then
+            echo "Layveo already has files for $CLIENT. Tick overwrite to replace them."; exit 1
+          fi
+          for ((i = 0; i < have; i += 25)); do
+            jq --arg c "$CLIENT" --argjson i "$i" '{action:"push", client:$c, files:(.files[$i:$i+25] | map({path, content}))}' from.json \
+              | call "$TO_URL" > /dev/null
+            echo "Copied $(( i + 25 < have ? i + 25 : have )) of $have"
+          done
+          jq -n --arg c "$CLIENT" '{action:"pull", client:$c}' | call "$TO_URL" > after.json
+          if ! diff <(jq -S '.files | sort_by(.path)' from.json) <(jq -S '.files | sort_by(.path)' after.json) > /dev/null; then
+            echo "The copy on Layveo differs from YuRocket's folder."; exit 1
+          fi
+          echo "Done: all $have files are on Layveo and match."
+          rm -f from.json to.json after.json

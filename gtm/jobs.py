@@ -1,4 +1,4 @@
-"""Run the jobs queued on the GTM Engine page (app.yurocket.com/settings/gtm-engine/clients).
+"""Run the jobs queued on the GTM Engine (app.layveo.com/gtm-engine).
 
 The page stores each client's folder (intake.yaml, brain/v1.json, status.json, ...) in the
 database and queues jobs. This runner, inside GitHub Actions, claims one job at a time through
