@@ -249,7 +249,8 @@ def test_picks_healthy_matching_inboxes_when_none_are_set(client, settings, camp
     assert json.loads((folder / "brief.yaml").read_text())["sender_emails"] == ["a@getnorthwind.com",
                                                                                  "b@northwindhq.com"]
     assert sender.created[0]["email_list"] == ["a@getnorthwind.com", "b@northwindhq.com"]
-    assert sender.created[0]["daily_limit"] == 2 * 30                 # campaign total = inboxes x per inbox
+    assert sender.created[0]["daily_limit"] == 2 * 15     # campaign total from the inboxes' real limits (15 each)
+    assert sender.created[0]["email_gap"] == 9                         # at least 9 minutes between emails
     assert sender.activated == ["cmp-1"]
 
 

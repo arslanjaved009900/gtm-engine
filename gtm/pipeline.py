@@ -29,7 +29,8 @@ from gtm.gates import gate
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
 from gtm.operator import (LaunchError, LaunchRecord, build_campaign, campaign_daily_limit, lead_payload,
-                          ready_leads, sender_first_name)
+                          ready_leads, sender_first_name, sending_settings)
+from gtm.sending import GAP_SETTINGS, Capacity, Schedule, plan_capacity, plan_schedule
 from gtm.providers.base import Enricher, PeopleSource, Sender, Verifier
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, GeneralICP, Sequence
 from gtm.store import ClientStore
@@ -88,6 +89,7 @@ class LaunchResult:
     activated: bool
     decision: Decision
     problems: list[str] = field(default_factory=list)
+    plan: str = ""                    # when and how much it sends, in words, when that changed
 
 
 class Pipeline:
@@ -161,6 +163,27 @@ class Pipeline:
 
     def _brief(self, campaign: str) -> CampaignBrief:
         return CampaignBrief.model_validate(self.store.read_brief(campaign))
+
+    def shared_inboxes(self, campaign: str) -> dict[str, int]:
+        """For each inbox, how many live campaigns use it, this one included."""
+        root, counts = self.store.dir / "campaigns", {}
+        for d in sorted(root.iterdir()) if root.exists() else []:
+            rec = LaunchRecord(d).load() if d.is_dir() and d.name != campaign else {}
+            if rec.get("campaign_id") and rec.get("status") != "paused":
+                for email in rec.get("senders") or []:
+                    counts[email.lower()] = counts.get(email.lower(), 0) + 1
+        return {email: n + 1 for email, n in counts.items()}
+
+    def sending_plan(self, campaign: str, brief: CampaignBrief, senders: list[str], accounts: list,
+                     per_inbox: int, leads: list[Lead]) -> tuple[Schedule | None, Capacity]:
+        """Daily volume from each inbox's real Instantly limit, and the sending window from where the
+        campaign's leads are (see gtm/sending.py)."""
+        capacity = plan_capacity(senders, accounts, per_inbox, self.shared_inboxes(campaign))
+        schedule = None
+        if brief.timing_by_lead_location:
+            schedule = plan_schedule([lead.location for lead in leads if lead.status in ("researched", "uploaded")],
+                                     window=brief.sending_window, min_minutes=capacity.window_minutes)
+        return schedule, capacity
 
     def _other_campaign_leads(self, campaign: str) -> list[Lead]:
         root = self.store.dir / "campaigns"
@@ -360,9 +383,10 @@ class Pipeline:
         leads = ls.load()
         guard = GuardianState(ls.dir)
 
+        accounts = p.sender.list_accounts()
         decision = preflight(caps=self.settings.caps, requested_limit=brief.daily_limit_per_inbox,
                              ceiling=guard.ceiling(brief.daily_limit_per_inbox),
-                             sender_emails=brief.sender_emails, accounts=p.sender.list_accounts(),
+                             sender_emails=brief.sender_emails, accounts=accounts,
                              leads=leads)
         guard.record(decision)
         self._emit("guardian.preflight", campaign, "deliverability_guardian", action=decision.action,
@@ -374,16 +398,24 @@ class Pipeline:
         record = LaunchRecord(ls.dir)
         rec = record.load()
         created = False
+        plan_text = ""
         if not rec.get("campaign_id"):
+            schedule, capacity = self.sending_plan(campaign, brief, decision.senders, accounts,
+                                                   decision.daily_limit, leads)
             payload = build_campaign(name=f"{brain.company_name} | {brief.name} | seq v{seq_version}",
                                      seq=seq, brief=brief, senders=decision.senders,
-                                     daily_limit=decision.daily_limit)
+                                     daily_limit=decision.daily_limit, schedule=schedule,
+                                     daily_total=capacity.total)
             rec = {"campaign_id": p.sender.create_campaign(payload), "sequence_version": seq_version,
-                   "status": "paused", "daily_limit": decision.daily_limit, "senders": decision.senders}
+                   "status": "paused", "daily_limit": decision.daily_limit, "senders": decision.senders,
+                   "daily_total": capacity.total, **({"schedule": schedule.as_dict()} if schedule else {})}
+            rec["gap"] = self._set_gap(rec["campaign_id"])
             record.save(rec)
             created = True
+            plan_text = "; ".join(x for x in ((schedule.summary() if schedule else ""), capacity.summary()) if x)
             self._emit("campaign.created", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
-                       sequence_version=seq_version, senders=decision.senders, daily_limit=decision.daily_limit)
+                       sequence_version=seq_version, senders=decision.senders, daily_limit=decision.daily_limit,
+                       daily_total=capacity.total, schedule=rec.get("schedule"))
         elif rec.get("sequence_version") != seq_version:
             raise LaunchError(f"Instantly campaign {rec['campaign_id']} runs sequence v{rec['sequence_version']} "
                               f"but v{seq_version} is approved. Create a new campaign for the new copy.")
@@ -399,6 +431,8 @@ class Pipeline:
             ls.save(leads)
             self._emit("leads.uploaded", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
                        count=uploaded, response=totals)
+            if not created:                    # new leads may sit in other time zones: re-plan the window
+                rec, plan_text = self.refresh_sending(campaign, rec, accounts, leads)
 
         activated = False
         if activate:
@@ -408,7 +442,50 @@ class Pipeline:
             activated = True
             record.save({**rec, "status": "active"})
             self._emit("campaign.activated", campaign, "campaign_operator", campaign_id=rec["campaign_id"])
-        return LaunchResult(rec["campaign_id"], created, uploaded, activated, decision, problems)
+        return LaunchResult(rec["campaign_id"], created, uploaded, activated, decision, problems, plan_text)
+
+    def _set_gap(self, campaign_id: str) -> bool:
+        """9-15 minutes between two emails from one inbox. Its own update: if Instantly turns the random
+        wait down, the campaign keeps everything else."""
+        sender = self._need_providers().sender
+        if not hasattr(sender, "update_campaign"):
+            return False
+        try:
+            sender.update_campaign(campaign_id, GAP_SETTINGS)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Instantly did not take the random gap for %s: %s", campaign_id, exc)
+            return False
+
+    def refresh_sending(self, campaign: str, rec: dict, accounts: list,
+                        leads: list[Lead] | None = None) -> tuple[dict, str]:
+        """Bring a launched campaign's window and daily volume in line with its leads and its inboxes'
+        real limits. Returns the saved record and, when something changed, what it is now in words."""
+        sender = self._need_providers().sender
+        if not hasattr(sender, "update_campaign"):
+            return rec, ""
+        brief = self._brief(campaign)
+        ls = self.lead_store(campaign)
+        senders = rec.get("senders") or brief.sender_emails
+        per_inbox = min(rec.get("daily_limit", brief.daily_limit_per_inbox),
+                        GuardianState(ls.dir).ceiling(brief.daily_limit_per_inbox))
+        schedule, capacity = self.sending_plan(campaign, brief, senders, accounts, per_inbox,
+                                               leads if leads is not None else ls.load())
+        if rec.get("max_total") is not None:             # a Guardian slow-down caps the volume
+            capacity.cap_total(rec["max_total"])
+        fields: dict = {}
+        if schedule and schedule.as_dict() != rec.get("schedule"):
+            fields.update(sending_settings(brief, schedule))
+        if capacity.total != rec.get("daily_total"):
+            fields["daily_limit"] = capacity.total
+        if not fields:
+            return rec, ""
+        sender.update_campaign(rec["campaign_id"], fields)
+        rec = {**rec, "daily_total": capacity.total, **({"schedule": schedule.as_dict()} if schedule else {})}
+        LaunchRecord(ls.dir).save(rec)
+        self._emit("campaign.retimed", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
+                   schedule=rec.get("schedule"), daily_total=capacity.total)
+        return rec, "; ".join(x for x in ((schedule.summary() if schedule else ""), capacity.summary()) if x)
 
     def guard(self, campaign: str, apply: bool = True) -> Decision:
         """Deliverability Guardian, post-launch: throttle or pause on bounce/complaint caps."""
@@ -428,9 +505,13 @@ class Pipeline:
                    daily_limit=decision.daily_limit, reasons=decision.reasons, sent=stats.sent,
                    bounced=stats.bounced, complaints=stats.complaints)
         if apply and decision.action == "throttle" and decision.daily_limit < rec.get("daily_limit", base):
-            p.sender.set_daily_limit(rec["campaign_id"],
-                                     campaign_daily_limit(decision.daily_limit, rec.get("senders") or brief.sender_emails))
-            rec = {**rec, "daily_limit": decision.daily_limit}
+            senders = rec.get("senders") or brief.sender_emails
+            # Halve what the campaign really sends (its share of the inboxes' real limits), and keep that
+            # as a ceiling the sending plan never lifts; only a person's guardian-reset does.
+            current = rec.get("daily_total") or campaign_daily_limit(rec.get("daily_limit", base), senders)
+            total = max(1, current // 2)
+            p.sender.set_daily_limit(rec["campaign_id"], total)
+            rec = {**rec, "daily_limit": decision.daily_limit, "daily_total": total, "max_total": total}
             LaunchRecord(ls.dir).save(rec)
             self._emit("campaign.throttled", campaign, "deliverability_guardian", campaign_id=rec["campaign_id"],
                        daily_limit=decision.daily_limit, reasons=decision.reasons)

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from gtm.leads import Lead, now
 from gtm.schemas import BusinessBrain, CampaignBrief, Sequence
+from gtm.sending import EMAIL_GAP_MIN, Schedule
 
 # Our placeholders -> Instantly's built-in lead fields. Custom variables keep their names.
 # sender_first_name becomes Instantly's own variable for the inbox that actually sends the email,
@@ -67,7 +68,7 @@ UK_EUROPE = {"united kingdom", "uk", "great britain", "england", "scotland", "wa
              "ireland", "germany", "france", "netherlands", "spain", "italy", "sweden", "denmark", "norway",
              "belgium", "switzerland", "austria", "portugal", "finland", "poland", "europe"}
 UK_TZ = "Europe/Isle_of_Man"     # Instantly's list has no Europe/London; the Isle of Man keeps UK time
-SETTINGS_VERSION = 1             # raise when sending_settings changes, to re-apply it to live campaigns
+SETTINGS_VERSION = 2             # raise when sending_settings changes, to re-apply it to live campaigns
 
 
 def schedule_for(brief: CampaignBrief) -> tuple[str, str, str]:
@@ -91,9 +92,10 @@ def schedule_for(brief: CampaignBrief) -> tuple[str, str, str]:
 UNSUBSCRIBE_HEADER = {"insert_unsubscribe_header": True}
 
 
-def sending_settings(brief: CampaignBrief) -> dict:
-    """Schedule settings, for a new campaign and (once per SETTINGS_VERSION) a live one."""
-    tz, start, end = schedule_for(brief)
+def sending_settings(brief: CampaignBrief, schedule: Schedule | None = None) -> dict:
+    """Schedule settings, for a new campaign and a live one. With `schedule` (planned from the leads'
+    locations, see gtm/sending.py) its window is used; without, the brief's regions decide."""
+    tz, start, end = (schedule.timezone, schedule.start, schedule.end) if schedule else schedule_for(brief)
     return {
         "campaign_schedule": {"schedules": [{
             "name": "Business hours",
@@ -105,14 +107,16 @@ def sending_settings(brief: CampaignBrief) -> dict:
 
 
 def build_campaign(*, name: str, seq: Sequence, brief: CampaignBrief, senders: list[str],
-                   daily_limit: int) -> dict:
-    """daily_limit is per inbox (what the Guardian decides); the payload carries the campaign total."""
+                   daily_limit: int, schedule: Schedule | None = None, daily_total: int | None = None) -> dict:
+    """daily_limit is per inbox (what the Guardian decides); the payload carries the campaign total,
+    planned from each inbox's real limit when `daily_total` is given (see gtm/sending.py)."""
     return {
         "name": name,
-        **sending_settings(brief),
+        **sending_settings(brief, schedule),
         "sequences": build_sequences(seq),
         "email_list": senders,
-        "daily_limit": campaign_daily_limit(daily_limit, senders),
+        "daily_limit": daily_total if daily_total is not None else campaign_daily_limit(daily_limit, senders),
+        "email_gap": EMAIL_GAP_MIN,  # the random extra wait goes in its own update (see GAP_SETTINGS)
         "stop_on_reply": True,
         "stop_on_auto_reply": False,
         "open_tracking": False,      # tracking pixels and rewritten links hurt cold deliverability

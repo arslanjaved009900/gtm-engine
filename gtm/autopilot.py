@@ -47,6 +47,7 @@ from gtm.agents.strategist import plan_campaigns
 from gtm.leadpool import funnel, lead_pools, seed_from_pool
 from gtm.leads import LeadStore, jsonl_lines, now
 from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
+from gtm.sending import GAP_SETTINGS
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
 from gtm.store import ClientStore, GateError, slugify
 
@@ -124,6 +125,8 @@ class AutopilotSettings(BaseModel):
     min_fit_score: int = 60
     sending_timezone: str = "America/Detroit"
     sending_window: str = "09:00-17:00"
+    timing_by_lead_location: bool = Field(True, description="Send in working hours where the leads are "
+                                                            "(read from their locations), not in sending_timezone.")
     sender_company: str = Field("", description="Company name the emails sign with, e.g. 'YuRocket'. Empty: "
                                                 "the business profile's company name.")
 
@@ -515,30 +518,57 @@ class Autopilot:
             if d.action == "pause":
                 self.report.waiting.append(f"a person to check {name}, paused for bounces or complaints")
 
+    def _accounts(self) -> list:
+        """The client's Instantly inboxes with their real daily limits, read once per run."""
+        if getattr(self, "_account_list", None) is None:
+            self._account_list = self._sender().list_accounts()
+        return self._account_list
+
     def _apply_settings(self, name: str, rec: dict) -> None:
-        """Bring a live campaign's schedule and opt-out header up to the current settings, once, and
-        note its Instantly workspace so the app can subscribe it to reply webhooks."""
+        """Keep a live campaign's sending window and daily volume in line with where its leads are and
+        its inboxes' real limits (every run, changed only when they differ), and once per settings
+        version the 9-15 minute spacing and the opt-out header. Notes its Instantly workspace so the app
+        can subscribe it to reply webhooks."""
         sender = self._sender()
-        if rec.get("settings_version", 0) >= SETTINGS_VERSION or not hasattr(sender, "update_campaign"):
+        if not hasattr(sender, "update_campaign"):
             return
         try:
-            data = sender.update_campaign(rec["campaign_id"], sending_settings(self.pipe._brief(name)))
+            new, text = self.pipe.refresh_sending(name, rec, self._accounts())
+            rec.update(new)
+            if text:
+                self.report.actions.append(f"{name}: {text}")
         except Exception as exc:  # noqa: BLE001 - a settings refresh must not stop the guard
-            log.warning("Could not update %s sending hours: %s", name, exc)
+            log.warning("Could not update %s sending plan: %s", name, exc)
+        if rec.get("settings_version", 0) >= SETTINGS_VERSION:
             return
-        try:                                   # separate call: a rejected header must not undo the hours
-            sender.update_campaign(rec["campaign_id"], UNSUBSCRIBE_HEADER)
-            header = True
+        data: dict = {}
+        if not rec.get("schedule"):            # no lead locations to go by: the brief's regions decide
+            try:
+                data = sender.update_campaign(rec["campaign_id"], sending_settings(self.pipe._brief(name))) or {}
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Could not update %s sending hours: %s", name, exc)
+                return
+        try:                                   # separate calls: a rejected field must not undo the others
+            data = sender.update_campaign(rec["campaign_id"], GAP_SETTINGS) or data
+            gap = True
         except Exception as exc:  # noqa: BLE001
-            log.warning("Instantly did not take the unsubscribe header for %s: %s", name, exc)
-            header = False
-        rec.update(settings_version=SETTINGS_VERSION, unsubscribe_header=header,
+            log.warning("Instantly did not take the random gap for %s: %s", name, exc)
+            gap = False
+        header = bool(rec.get("unsubscribe_header"))
+        if not header:
+            try:
+                data = sender.update_campaign(rec["campaign_id"], UNSUBSCRIBE_HEADER) or data
+                header = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Instantly did not take the unsubscribe header for %s: %s", name, exc)
+        rec.update(settings_version=SETTINGS_VERSION, unsubscribe_header=header, gap=gap,
                    **({"organization": data["organization"]} if isinstance(data, dict) and data.get("organization")
                       else {}))
         LaunchRecord(self.store.dir / "campaigns" / name).save(rec)
-        self.report.actions.append(f"{name}: sending hours updated in Instantly"
-                                   + (", unsubscribe header on" if header else
-                                      "; Instantly did not take the unsubscribe header"))
+        self.report.actions.append(
+            f"{name}: " + ("9-15 minutes between emails from each inbox" if gap else
+                           "Instantly did not take the random gap; emails stay 9 minutes apart")
+            + ("" if header else "; Instantly did not take the unsubscribe header"))
 
     # ------------------------------------------------------------------ 3. analyze
     def analyze(self) -> None:
@@ -655,6 +685,7 @@ class Autopilot:
                 max_enrichment_credits=self.cfg.max_enrichment_credits, min_fit_score=self.cfg.min_fit_score,
                 sender_emails=self.cfg.sender_emails, daily_limit_per_inbox=self.cfg.daily_limit_per_inbox,
                 sending_timezone=self.cfg.sending_timezone, sending_window=self.cfg.sending_window,
+                timing_by_lead_location=self.cfg.timing_by_lead_location,
                 sender_company=self.cfg.sender_company)
             folder = self.store.dir / "campaigns" / slug
             folder.mkdir(parents=True, exist_ok=True)
@@ -936,6 +967,8 @@ class Autopilot:
         if r.uploaded or r.activated:
             self.report.actions.append(f"{name}: uploaded {r.uploaded} leads to Instantly"
                                        + (" and started sending" if r.activated else ""))
+        if r.plan:
+            self.report.actions.append(f"{name}: {r.plan}")
         if not live:
             self._wait(cs, "a person to tell @Operator to start sending in the chat (it asks before sending)")
         return None

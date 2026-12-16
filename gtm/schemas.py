@@ -147,7 +147,10 @@ class CampaignBrief(BaseModel):
     max_contacts_per_company: int = 2
     sender_emails: list[str] = Field(default_factory=list, description="Instantly inboxes to send from.")
     sending_timezone: str = "America/Detroit"   # Instantly's name for US Eastern
-    sending_window: str = "09:00-17:00"
+    sending_window: str = Field("09:00-17:00", description="Working hours, in the leads' own local time when "
+                                                           "timing_by_lead_location is on.")
+    timing_by_lead_location: bool = Field(True, description="Pick the sending window from where the leads are; "
+                                                            "off: send in sending_timezone.")
     sending_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5], description="0=Sunday.")
     daily_limit_per_inbox: int = Field(30, description="Requested; the Guardian can only lower it.")
     sender_company: str = Field("", description="Company name the emails sign with; empty: the profile's name.")

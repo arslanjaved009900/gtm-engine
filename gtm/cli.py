@@ -177,6 +177,12 @@ def cmd_guardian_reset(args, settings: Settings) -> None:
     if args.limit > settings.caps.max_daily_per_inbox:
         sys.exit(f"--limit may not exceed the hard cap of {settings.caps.max_daily_per_inbox}.")
     GuardianState(store.dir / "campaigns" / args.campaign).reset(args.limit, by=args.by)
+    from gtm.operator import LaunchRecord
+    record = LaunchRecord(store.dir / "campaigns" / args.campaign)
+    rec = record.load()
+    if rec.get("max_total") is not None:            # lift the slow-down's cap on the daily volume too
+        rec.pop("max_total")
+        record.save({**rec, "daily_limit": args.limit})
     print(f"Guardian ceiling for {args.campaign} reset to {args.limit}/inbox by {args.by}. "
           "Instantly keeps its current limit until the next launch run.")
 
