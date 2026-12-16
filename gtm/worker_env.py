@@ -1,4 +1,4 @@
-"""Load the API keys and settings saved on the GTM Engine page (app.yurocket.com) into a
+"""Load the API keys and settings saved on the GTM Engine admin page (app.layveo.com/admin/keys) into a
 GitHub Actions job.
 
 No secret is stored in GitHub. The job asks GitHub for an OIDC identity token (needs
