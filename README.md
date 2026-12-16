@@ -172,6 +172,8 @@ gtm pipeline northwind                                   # deals by stage, next 
 gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancelled
 ```
 
+**Results report.** `gtm report northwind --days 7 --tz America/New_York` writes `reports/results-<date>.md` and `.json`: meetings booked, held and no-shows, replies and positive replies by campaign, meetings coming up, the pipeline, drafts waiting for a person, follow-ups due, and the questions the knowledge centre could not answer. It reads only the client folder, so it needs no keys.
+
 **Follow-ups** (`"follow_ups": true`, the default). A "not now" gets a check-in on the date the lead gave; a no-show gets a reschedule note; a referral ("talk to Sam, sam@acme.com") becomes a new lead, checked against suppression and existing leads. Follow-ups are written by the `follow_up` skill and obey `reply_mode` like replies do. They are kept in `followups.json`.
 
 **Knowledge centre.** Put the client's own documents as `.md` or `.txt` files in `knowledge/` in the client folder: FAQ, pricing rules, security answers, integrations, case studies. For each reply the Reply Handler gets the few most relevant passages (BM25 search, no outside service) next to the business brain, and answers only from those two. A question neither covers becomes a draft for a person and is added once to `knowledge/unanswered.md`; when the client writes the answer into any file there, every later lead gets it.

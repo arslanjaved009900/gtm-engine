@@ -377,6 +377,14 @@ def cmd_pipeline(args, settings: Settings) -> None:
         print(f"  due {d['next_action_at']}  {d['email']:35} {d['next_action']} ({d['owner']})")
 
 
+def cmd_report(args, settings: Settings) -> None:
+    """Results for the last N days, measured in meetings: reports/results-<date>.md and .json."""
+    from gtm.report import write
+    path = write(settings.data_dir / args.client, days=args.days, tz=args.tz)
+    print(path.read_text())
+    print(f"Saved to {path}")
+
+
 def cmd_meeting(args, settings: Settings) -> None:
     """A person records how a booked meeting went: held, no-show or cancelled."""
     from datetime import datetime, timezone
@@ -557,6 +565,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--interval", type=int, default=60); s.set_defaults(func=cmd_send_worker)
     s = sub.add_parser("pipeline", help="Deals by stage and the next actions due.")
     s.add_argument("client"); s.set_defaults(func=cmd_pipeline)
+    s = sub.add_parser("report", help="Results for the last N days: meetings, replies, pipeline.")
+    s.add_argument("client"); s.add_argument("--days", type=int, default=7)
+    s.add_argument("--tz", default="UTC"); s.set_defaults(func=cmd_report)
     s = sub.add_parser("meeting", help="Record how a booked meeting went.")
     s.add_argument("client"); s.add_argument("email"); s.add_argument("outcome", choices=["held", "no-show", "cancelled"])
     s.add_argument("--by", required=True); s.set_defaults(func=cmd_meeting)
