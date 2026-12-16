@@ -97,6 +97,13 @@ Add `-v` before the command to log each model call and critic round.
 
 Fill in the Phase 2 section of the campaign's `brief.yaml` first: `sender_emails` (warmed Instantly inboxes), `max_enrichment_credits`, `min_fit_score`, sending window and timezone.
 
+How campaigns are planned, filled and tested (`gtm/capacity.py`, `gtm/autopilot.py`):
+
+- **Fewer, bigger campaigns.** At most `max_active_campaigns` (default 2). A second campaign is planned only after every running one has a test verdict, and not within `min_days_between_new_campaigns` (7). The Strategist sees the inboxes' real capacity (emails a day, new people a week) and plans slices big enough for weeks of sending.
+- **Lead runway.** Each campaign keeps `runway_days` (7) of people ready ahead of what is sent (qualified, researched, or in Instantly not yet contacted), never more than `max_runway_days` (14). Lists and research happen just in time.
+- **Refill before replace.** When a campaign's search runs out, the Strategist widens the same campaign (same persona and offer) up to `max_widen_rounds` (2) times before it gives up its place.
+- **Controlled A/B tests.** Each campaign runs a champion against one challenger that changes one element. Once every live version has reached `test_sample_per_variant` (250) people, they have had the whole sequence, and `test_reply_wait_days` (3) business days have passed, the Analyst names the winner and the next test; the Copywriter writes it, the Critic and Reviewer check it, and the Operator adds it in Instantly and switches the losers off (`v_disabled`). After `max_test_rounds` (3) with the best positive reply rate under `min_positive_reply_rate` (0.5%), the campaign stops and a new segment is planned.
+
 How the Campaign Operator sends (`gtm/sending.py`):
 
 - **Spacing:** each inbox waits 9 minutes plus up to 6 random minutes between two emails (9-15 minutes), so sending looks like a person at work, not a burst.

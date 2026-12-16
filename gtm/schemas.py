@@ -9,11 +9,22 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Business brain (client level, stable)
 # ---------------------------------------------------------------------------
+
+
+
+def _fill_missing(**defaults):
+    """A before-validator that fills fields older saved documents lack. The fields stay required in the
+    JSON schema the models see (strict outputs require every field), but old files still load."""
+    @model_validator(mode="before")
+    @classmethod
+    def fill(cls, data):
+        return {**defaults, **data} if isinstance(data, dict) else data
+    return fill
 
 
 class Offer(BaseModel):
@@ -215,6 +226,11 @@ class Variant(BaseModel):
     variant_id: str = Field(description="A, B, ...")
     angle: str
     steps: list[EmailStep]
+    retired: bool = Field(description="Set by the engine when a test drops this version; never by "
+                                             "the Copywriter.")
+    tests: str = Field(description="For a challenger: the one element it changes from the current "
+                                   "winner. Empty for the first versions.")
+    fill_older_files = _fill_missing(retired=False, tests="")
 
 
 class PersonalizationVariable(BaseModel):
@@ -317,6 +333,11 @@ class PlannedCampaign(BaseModel):
                     "standing pain; lead_pool: re-targets one of the lead_pools, with no new search.")
     from_pool: str = Field(description="The pool_id this campaign uses when campaign_type is lead_pool; "
                                        "otherwise an empty string.")
+    estimated_audience: int = Field(description="How many people the lead source can likely find for this "
+                                                   "slice; it should cover at least `weeks_of_sending` weeks.")
+    widen_options: list[str] = Field(description="Ways to widen this same campaign when its search runs out, "
+                                                 "nearest first (adjacent titles, sizes, regions).")
+    fill_older_files = _fill_missing(estimated_audience=0, widen_options=[])
 
 
 class CampaignPlan(BaseModel):
@@ -354,6 +375,14 @@ class CampaignVerdict(BaseModel):
     decision: Literal["scale", "iterate_copy", "retarget", "stop", "too_early"]
     reason: str
     winning_variant: str = Field(description="Variant id that is ahead, or empty.")
+    champion: str = Field(description="The version to keep as the one to beat: the clear winner, or on a "
+                                          "tie the one that has run longest.")
+    retire_variants: list[str] = Field(description="Versions to switch off: clear losers only, never the "
+                                                   "champion.")
+    next_test: str = Field(description="The ONE element the next challenger changes from the champion "
+                                       "(subject, opening line, angle, offer framing or call to action), how, "
+                                       "and why the numbers point there. Empty when stopping.")
+    fill_older_files = _fill_missing(champion="", retire_variants=[], next_test="")
 
 
 class PerformanceReport(BaseModel):
@@ -361,6 +390,21 @@ class PerformanceReport(BaseModel):
     verdicts: list[CampaignVerdict]
     learnings: list[str]
     next_campaign_ideas: list[str]
+
+
+class WidenedSearch(BaseModel):
+    """The Strategist widening a campaign whose search ran out, keeping its persona and offer."""
+    search_filters: SearchFilters
+    what_changed: str = Field(description="What was added or loosened, in one sentence.")
+    same_persona_and_offer: bool = Field(description="False if widening would need a different persona or "
+                                                     "offer; then plan a new campaign instead.")
+
+
+class Challenger(BaseModel):
+    """A new email version to test against the champion."""
+    variant: Variant
+    change: str = Field(description="The one element changed from the champion, in a few words.")
+    hypothesis: str = Field(description="Why this change should get more positive replies.")
 
 
 # --------------------------------------------------------------------------- team chat
