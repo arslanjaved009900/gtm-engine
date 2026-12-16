@@ -372,8 +372,9 @@ class ChatRoute(BaseModel):
     campaign: str = Field(description="The campaign slug it is about, exactly as listed, or empty.")
     intent: Literal["instruction", "question", "action", "chat"] = Field(
         description="instruction: change how an agent works; question: wants an answer; action: pause or "
-                    "resume a campaign; chat: greeting or thanks.")
-    action: Literal["none", "pause", "resume"]
+                    "resume a campaign, or tell agents to go ahead with their work now; chat: greeting or thanks.")
+    action: Literal["none", "pause", "resume", "go"] = Field(
+        description="go: do the work now (plan a campaign, build the list, write the emails, launch...).")
     summary: str = Field(description="The instruction or question in one plain sentence, kept faithful.")
 
 

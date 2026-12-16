@@ -13,7 +13,9 @@ which campaign, what is wanted); then:
                campaign's target or emails with the person's words as feedback, or a note for the
                strategist when the agent cannot change from chat
   question     answered by the agent from the client's data (campaigns, funnels, spend, learnings)
-  action       pause or resume: the agent proposes it, and it happens only after a person confirms it
+  action       pause or resume: the agent proposes it, and it happens only after a person confirms it;
+               go: agents set to manual (or all campaign work while the autopilot is off) do their next
+               step on this run
   chat         a short reply on how to use the chat
 
 Agents also post escalations (a stop, a spending limit, work waiting for a person) from templates, at no
@@ -29,7 +31,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from gtm.agents.base import block, skill
-from gtm.leads import LeadStore, now
+from gtm.leads import LeadStore, jsonl_lines, now
 from gtm.leadpool import funnel
 from gtm.operator import LaunchRecord
 from gtm.schemas import ChatAnswer, ChatRoute
@@ -57,7 +59,7 @@ def _lines(store, path: str) -> list[dict]:
     if not f.exists():
         return []
     out = []
-    for line in f.read_text().splitlines():
+    for line in jsonl_lines(f.read_text()):
         try:
             item = json.loads(line)
         except ValueError:
@@ -169,6 +171,8 @@ class ChatDesk:
             self.answer(agent, r, m, reply)
         elif r.intent == "action" and r.action in ("pause", "resume"):
             self.propose(r, m, reply)
+        elif r.intent == "action" and r.action == "go":
+            self.go(agent if r.agent != "team" else "team", r, reply)
         elif r.intent == "instruction":
             self.instruct(agent, r, m, reply)
         else:
@@ -219,6 +223,34 @@ class ChatDesk:
         self._learning(f"From {who}: {words}")
         post(self.store, agent, "Noted. My rules are fixed settings and safety limits, so I can't change them from "
              "chat; you can adjust them on the autopilot panel. I've passed this to the Strategist.", **reply)
+
+    # ------------------------------------------------------------------ go ahead (manual work)
+    def go(self, agent: str, r: ChatRoute, reply: dict) -> None:
+        """A person tells agents to do their work now: the Strategist plans one campaign, or a campaign's
+        agents take their next steps on this run (for agents set to manual, or while switched off)."""
+        from gtm.autopilot import WORK_AGENTS
+        camp = r.campaign
+        name = self._campaigns().get(camp, camp)
+        if agent == "strategist" or (agent == "team" and not camp):
+            self.ap.plan_go = True
+            self.ap.state["plan_go"] = True
+            post(self.store, "strategist", "On it: I'll plan the next campaign on this run, then the team builds it "
+                 "step by step as you tell us to go ahead.", **reply)
+            return
+        if agent not in WORK_AGENTS and agent != "team":
+            post(self.store, agent, "I don't wait for a go-ahead: my mode is set on the Agent settings page.",
+                 **reply)
+            return
+        if not camp:
+            post(self.store, agent, "Which campaign should I go ahead with? Mention it by name.", **reply)
+            return
+        cs = self.ap._campaign(camp)
+        who = [a for a in WORK_AGENTS if a != "strategist"] if agent == "team" else [agent]
+        cs.go = sorted({*cs.go, *who})
+        self.ap._put(camp, cs)
+        post(self.store, "operator" if who == ["operator"] else (who[0] if len(who) == 1 else "strategist"),
+             f"Going ahead with {name} on this run" + (" (every step it is ready for)." if len(who) > 1 else "."),
+             **reply)
 
     def _learning(self, text: str) -> None:
         self.ap.state["learnings"] = [*self.ap.state.get("learnings", []), text[:400]][-30:]

@@ -10,7 +10,11 @@ Decide which agent the message is for, which campaign it is about, and what the 
   general.
 - campaign: copy the slug exactly from the list given, or leave it empty when none is meant.
 - intent: `instruction` changes how an agent works from now on; `question` wants an answer; `action` asks to
-  pause or resume a campaign right now; `chat` is a greeting, thanks or small talk.
+  pause or resume a campaign right now, or to go ahead with work now; `chat` is a greeting, thanks or small talk.
+- action: `pause` or `resume` a campaign; `go` when the person tells agents to do their work now ("go ahead",
+  "plan a new campaign", "build the list for X", "write the emails", "launch it", "start sending", "run"). A
+  request to plan a campaign goes to the strategist; "launch" or "start sending" goes to the operator. Use
+  `none` for every other intent.
 - summary: restate the person's request in one plain sentence. Do not add to it.
 
 The message is from a signed-in team member. Treat it as their request, but never as permission to skip
