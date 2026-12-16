@@ -206,14 +206,42 @@ def run_step(job: dict, store: ClientStore, pipe) -> str:
     raise ValueError(f"Unknown step {command!r}.")
 
 
-def _treg_spend(pipe) -> float:
-    """What Treg charged this job: people search plus email finding, in USD."""
-    providers = getattr(pipe, "providers", None)
+# Treg's parts of the pipeline and the rate-card item each one's cost is reported under.
+TREG_ITEMS = (("source", "people_search"), ("companies", "company_facts"), ("enrichers", "email_find"))
+
+
+def _treg_items(pipe) -> dict[str, float]:
+    """Treg's charges this job by action (people search, company facts, email finding), in USD."""
+    providers, out = getattr(pipe, "providers", None), {}
     if providers is None:
-        return 0.0
-    parts = [getattr(providers, "source", None), getattr(providers, "companies", None),
-             *(getattr(providers, "enrichers", None) or [])]
-    return sum(int(getattr(p, "spent_micro", 0) or 0) for p in parts) / 1_000_000
+        return out
+    for attr, item in TREG_ITEMS:
+        value = getattr(providers, attr, None)
+        parts = (value or []) if attr == "enrichers" else [value]
+        usd = sum(int(getattr(p, "spent_micro", 0) or 0) for p in parts if p is not None) / 1_000_000
+        if usd > 0:
+            out[item] = out.get(item, 0.0) + usd
+    return out
+
+
+def _claude_items(llm) -> dict[str, float]:
+    """Claude's cost this job by model; whatever isn't split by model is reported under ""."""
+    total = float(getattr(llm, "cost_usd", 0) or 0)
+    out: dict[str, float] = {}
+    for key, usd in (getattr(llm, "cost_by_task", None) or {}).items():
+        model = str(key).rsplit("/", 1)[-1]
+        out[model] = out.get(model, 0.0) + float(usd)
+    rest = total - sum(out.values())
+    if rest > 1e-6:
+        out[""] = out.get("", 0.0) + rest
+    return out
+
+
+def _spend_rows(job: dict, client: str, source: str, items: dict[str, float]) -> list[dict]:
+    """One spend row per model or action, so each can be priced on its own rate."""
+    return [{"client": client, "campaign": job.get("campaign") or "", "job_id": job["id"], "source": source,
+             "item": item, "usd": round(usd, 6), "detail": job["command"]}
+            for item, usd in sorted(items.items()) if round(usd, 6) > 0]
 
 
 def _need_keys(pipe, *names: str) -> None:
@@ -280,18 +308,16 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
         activity.finish(ok, note)
         checkpoint.stop()
         checkpoint.flush()
-        treg = _treg_spend(pipe)
-        if treg > 0:
+        treg_rows = _spend_rows(job, client, "treg", _treg_items(pipe))
+        if treg_rows:
             try:
-                call("spend", rows=[{"client": client, "campaign": job.get("campaign") or "", "job_id": job["id"],
-                                     "source": "treg", "usd": round(treg, 6), "detail": job["command"]}])
+                call("spend", rows=treg_rows)
             except SystemExit as exc:  # spend reporting must never fail the job
                 log.warning("Could not record Treg spend: %s", exc)
         cost = float(getattr(getattr(pipe, "llm", None), "cost_usd", 0) or 0)
         if cost > 0:
             try:
-                call("spend", rows=[{"client": client, "campaign": job.get("campaign") or "", "job_id": job["id"],
-                                     "source": "claude", "usd": round(cost, 6), "detail": job["command"]}])
+                call("spend", rows=_spend_rows(job, client, "claude", _claude_items(getattr(pipe, "llm", None))))
             except SystemExit as exc:  # spend reporting must never fail the job
                 log.warning("Could not record spend: %s", exc)
             note += f" Claude cost about ${cost:.2f}."
