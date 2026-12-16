@@ -162,3 +162,24 @@ def test_replies_are_still_handled_at_the_daily_limit(client, settings):
     ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg(max_usd_per_day=5))
     ap.state["spend"] = {"days": {today(): 9.0}, "campaigns": {}}
     ap._check_budget(limits=False)                               # no OutOfBudget: unsubscribes never wait
+
+
+def test_customer_credits_stop_the_run_before_any_ai_call(client, settings):
+    llm = FakeLLM({})
+    r = Autopilot(make_pipe(client, settings, llm), cfg(), credit_usd_left=0.0).run()
+    assert llm.calls == []
+    assert "the account's credits are used up: buy credits to continue" in r.note()
+
+
+def test_lead_data_counts_against_customer_credits(client, settings):
+    pipe = make_pipe(client, settings, FakeLLM({}))
+    pipe.providers.enrichers[0].spent_micro = 2_000_000          # $2 of lead data this run
+    ap = Autopilot(pipe, cfg(), credit_usd_left=1.5)
+    assert ap._data_cost() == 2.0
+    assert "credits are used up" in ap.run().note()
+
+
+def test_no_credit_limit_for_agency_clients(client, settings):
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
+    assert ap.credit_usd_left is None
+    ap._check_budget()                                           # no customer credits: nothing raised

@@ -152,9 +152,11 @@ class OutOfBudget(Exception):
 
 class Autopilot:
     def __init__(self, pipe, settings: AutopilotSettings | None = None, missing_keys: list[str] | None = None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, credit_usd_left: float | None = None):
         self.pipe, self.store = pipe, pipe.store
         self.cfg = settings or load_settings(self.store)
+        # What the customer's credits still cover, in USD of AI and lead-data cost (None: no credit limit).
+        self.credit_usd_left = credit_usd_left
         self.missing = set(missing_keys or [])
         self.report = RunReport()
         self.clock, self.started = clock, clock()
@@ -266,6 +268,8 @@ class Autopilot:
         spent = float(getattr(self.pipe.llm, "cost_usd", 0) or 0)
         if spent >= self.cfg.max_usd_per_run:
             raise OutOfBudget(f"Claude budget for this run (${self.cfg.max_usd_per_run:.2f}) used")
+        if self.credit_usd_left is not None and spent + self._data_cost() >= self.credit_usd_left:
+            raise OutOfBudget("the account's credits are used up: buy credits to continue")
         if limits and self.spent_today() >= self.cfg.max_usd_per_day:
             raise OutOfBudget(f"today's spending limit (${self.cfg.max_usd_per_day:.2f} for AI and lead data) "
                               "reached; work continues after midnight UTC")
@@ -274,6 +278,15 @@ class Autopilot:
                               "lead data) reached; raise it on the GTM Engine page to continue")
         if (self.clock() - self.started) / 60 >= self.cfg.max_minutes_per_run:
             raise OutOfBudget(f"time limit for this run ({self.cfg.max_minutes_per_run:.0f} min) reached")
+
+    def _data_cost(self) -> float:
+        """What lead data (Treg) cost in this run, in USD."""
+        providers = getattr(self.pipe, "providers", None)
+        if providers is None:
+            return 0.0
+        parts = [getattr(providers, "source", None), getattr(providers, "companies", None),
+                 *(getattr(providers, "enrichers", None) or [])]
+        return sum(int(getattr(p, "spent_micro", 0) or 0) for p in parts if p is not None) / 1_000_000
 
     def _set_deadline(self) -> None:
         """Email lookups are one call per lead and can be slow: stop them when the run's time is up."""
@@ -307,7 +320,7 @@ class Autopilot:
                     self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
         except OutOfBudget as exc:
             self.report.waiting.append(f"the next run ({exc})")
-            if "limit" in str(exc) or "out of credit" in str(exc):
+            if "limit" in str(exc) or "out of credit" in str(exc) or "credits are used up" in str(exc):
                 from gtm.chat import post
                 post(self.store, "autopilot", f"Paused: {exc}.", to="you", dedupe=True)
         finally:

@@ -5,6 +5,8 @@
 # "Run workflow" here. A check every 3 hours also picks up anything waiting (it stops after
 # a few seconds when the queue is empty, to save GitHub's free minutes).
 # Keys reach this job through GitHub's identity token; no secret is stored in GitHub.
+# One run serves every project that hosts the engine (YuRocket and Layveo), each through its own
+# worker gateway and database; one project's failure does not stop the other.
 name: Run queued jobs
 
 on:
@@ -22,10 +24,20 @@ concurrency:
 
 jobs:
   run:
+    name: run (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: yurocket
+            worker: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+          - target: layveo
+            worker: https://eitfwtnsuvuxqivvgvou.supabase.co/functions/v1/gtm-engine-worker
     env:
-      GTM_WORKER_URL: https://sqcapxyhbgdqudoburvy.supabase.co/functions/v1/gtm-engine-worker
+      GTM_TARGET: ${{ matrix.target }}
+      GTM_WORKER_URL: ${{ matrix.worker }}
     steps:
       - name: Anything waiting?
         id: peek
