@@ -97,6 +97,12 @@ Add `-v` before the command to log each model call and critic round.
 
 Fill in the Phase 2 section of the campaign's `brief.yaml` first: `sender_emails` (warmed Instantly inboxes), `max_enrichment_credits`, `min_fit_score`, sending window and timezone.
 
+How the Campaign Operator sends (`gtm/sending.py`):
+
+- **Spacing:** each inbox waits 9 minutes plus up to 6 random minutes between two emails (9-15 minutes), so sending looks like a person at work, not a burst.
+- **Sending window:** each lead's location gives its time zone, and the window is the part of the day that falls in working hours (`sending_window`, local time) for the most leads. It is re-planned whenever leads from new places are added. Leads it can't cover (for example US Pacific in a UK and US East campaign) are named in the run report. Set `timing_by_lead_location: false` to send in `sending_timezone` instead.
+- **Daily volume:** read from each inbox's real daily limit in Instantly, split fairly between the live campaigns that share the inbox, and never above what the Guardian allows. The window is kept long enough for an inbox's whole day at that spacing. A Guardian slow-down halves what the campaign really sends and stays until a person runs `gtm guardian-reset`.
+
 ```bash
 gtm build-list northwind cfos-hiring-controllers --limit 200   # needs the campaign ICP approved (G1)
 gtm qualify northwind cfos-hiring-controllers
