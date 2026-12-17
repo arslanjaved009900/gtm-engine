@@ -548,6 +548,12 @@ def cmd_meeting(args, settings: Settings) -> None:
     print(f"{args.email}: {args.outcome}")
 
 
+def cmd_server_worker(args, settings: Settings) -> None:
+    """The Layveo server's always-on worker (gtm/server_worker.py)."""
+    from gtm.server_worker import main as worker_main
+    worker_main(interval=args.interval, state=args.state)
+
+
 def cmd_send_worker(args, settings: Settings) -> None:
     """Our own sender: read replies and bounces, then send what is due, every --interval seconds."""
     import time as _time
@@ -738,6 +744,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("send-worker", help="Native sender: send due emails and read replies, in a loop.")
     s.add_argument("client"); s.add_argument("--once", action="store_true")
     s.add_argument("--interval", type=int, default=60); s.set_defaults(func=cmd_send_worker)
+    s = sub.add_parser("server-worker", help="Layveo server: run queued jobs, send for every Layveo-sending "
+                                             "client and the hourly bounce check, every minute.")
+    s.add_argument("--interval", type=int, default=60)
+    s.add_argument("--state", default="", help="Folder for lock files (default /var/lib/layveo-worker).")
+    s.set_defaults(func=cmd_server_worker)
     s = sub.add_parser("placement-test", help="Native sender: inbox placement test against the seed inboxes.")
     s.add_argument("client"); s.add_argument("--send", action="store_true", help="Start a new test now.")
     s.add_argument("--wait", type=int, default=0, help="Minutes to wait after sending, then check.")

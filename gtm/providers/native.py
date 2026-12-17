@@ -92,15 +92,29 @@ PROVIDER_NOT_SENDING = {"inactive", "suspended", "failed", "renewal_failed", "sc
 # A mailbox with no warmup score yet (Google / Microsoft sign-in, newly bought mailboxes) is not refused: it
 # starts at RAMP_START emails a day and adds RAMP_STEP every RAMP_DAYS from its first send, up to its limit.
 RAMP_START, RAMP_STEP, RAMP_DAYS = 5, 5, 3
+# Every new mailbox, warmed up or not, also ramps from RAMP_START cold emails a day to its own limit over
+# RAMP_FULL_DAYS from its first cold send: a sudden jump in volume is what providers flag.
+RAMP_FULL_DAYS = 14
+# The most cold emails one sending domain sends in 24 hours, across all its mailboxes: one bad day on a domain
+# should never be able to burn it (GTM_DOMAIN_DAILY_CAP overrides; 0 switches the cap off).
+DOMAIN_DAILY_CAP = 75
 
 
 def ramp_limit(box: "Mailbox", state: dict, at: datetime) -> int:
-    """Today's daily limit for a mailbox: its own limit, or the ramp while its warmup score is unknown."""
-    if box.warmup_score is not None:
-        return box.daily_limit
+    """Today's daily limit for a mailbox: its own limit, ramped up over its first RAMP_FULL_DAYS of sending
+    (and more slowly while its warmup score is unknown)."""
     first = state.get("first_send_at")
-    days = (at - datetime.fromisoformat(first)).days if first else 0
-    return min(box.daily_limit, RAMP_START + RAMP_STEP * max(0, days // RAMP_DAYS))
+    days = max(0, (at - datetime.fromisoformat(first)).days) if first else 0
+    limit = box.daily_limit
+    if days < RAMP_FULL_DAYS and limit > RAMP_START:
+        limit = min(limit, RAMP_START + (box.daily_limit - RAMP_START) * days // RAMP_FULL_DAYS)
+    if box.warmup_score is None:
+        limit = min(limit, RAMP_START + RAMP_STEP * (days // RAMP_DAYS))
+    return limit
+
+
+def domain_of(address: str) -> str:
+    return address.rsplit("@", 1)[-1].lower()
 
 
 # A campaign whose payload has "driven": true is run step by step by an outreach tree (gtm/sequence.py):
@@ -555,8 +569,11 @@ class NativeSender:
 
     def __init__(self, state_dir: Path, mailboxes: list[Mailbox], *, smtp=None, imap=None,
                  clock: Callable[[], datetime] = lambda: datetime.now(UTC), rng: random.Random | None = None,
-                 unsubscribe_url: str = "", caps: Caps | None = None, seed_imap=None):
+                 unsubscribe_url: str = "", caps: Caps | None = None, seed_imap=None,
+                 domain_checks=None, domain_daily_cap: int = DOMAIN_DAILY_CAP):
         self.dir = state_dir
+        self.domain_checks = domain_checks    # gtm.domain_auth.DomainChecks: no SPF or DMARC, no sending
+        self.domain_daily_cap = domain_daily_cap
         self.caps = caps or Caps()
         self.seed_imap = seed_imap            # placement tests: reads the seed inboxes (gtm/placement.py)
         (self.dir / "campaigns").mkdir(parents=True, exist_ok=True)
@@ -907,6 +924,16 @@ class NativeSender:
                 self._store(c)
         return moved
 
+    def _blocked_domains(self) -> dict[str, list[str]]:
+        """Sending domains that fail SPF or DMARC (gtm/domain_auth.py); none without domain checks."""
+        if self.domain_checks is None:
+            return {}
+        try:
+            return self.domain_checks.blocked({domain_of(b.email) for b in self.boxes.values() if b.active})
+        except Exception as exc:  # noqa: BLE001 - a broken check must not stop sending from good domains
+            log.warning("Domain checks failed: %s", exc)
+            return {}
+
     def mailbox_health(self) -> dict:
         """Each mailbox's status and the warnings a person should see."""
         state = self._boxstate()
@@ -929,6 +956,8 @@ class NativeSender:
             provider = state.get(e, {}).get("provider_status", "")
             if provider in PROVIDER_NOT_SENDING:
                 warnings.append(f"{e}: the mailbox provider reports it {provider.replace('_', ' ')}")
+        for dom, why in self._blocked_domains().items():
+            warnings.append(f"{dom} is not sending until its DNS is fixed: {'; '.join(why)}")
         return {"healthy": len(healthy), "total": len(boxes), "capacity": capacity, "need": need,
                 "boxes": boxes, "warnings": warnings}
 
@@ -1040,6 +1069,10 @@ class NativeSender:
             s["sends"] = [x for x in s.get("sends", []) if datetime.fromisoformat(x[0]) > day_ago]
             for old in ("day", "sent", "by_campaign"):
                 s.pop(old, None)
+        blocked = self._blocked_domains()
+        by_domain: dict[str, int] = {}
+        for e, s in state.items():
+            by_domain[domain_of(e)] = by_domain.get(domain_of(e), 0) + len(s.get("sends", []))
         for c in self._all():
             if c["status"] != "active" or not in_window(c["payload"], t):
                 continue
@@ -1059,6 +1092,9 @@ class NativeSender:
                     break
                 box = self.boxes.get(entry["mailbox"])
                 if box is None or not box.active or not self._healthy(state, box.email):
+                    continue
+                dom = domain_of(box.email)
+                if dom in blocked or (self.domain_daily_cap and by_domain.get(dom, 0) >= self.domain_daily_cap):
                     continue
                 s = state.setdefault(box.email, {})
                 s.setdefault("sends", [])
@@ -1107,6 +1143,7 @@ class NativeSender:
                 else:
                     entry["status"] = "completed"
                 s["sends"].append([t.isoformat(), c["id"]])
+                by_domain[dom] = by_domain.get(dom, 0) + 1
                 s.setdefault("first_send_at", t.isoformat())
                 sent_today += 1
                 gap = EMAIL_GAP_MIN + self.rng.uniform(0, RANDOM_WAIT_MAX)

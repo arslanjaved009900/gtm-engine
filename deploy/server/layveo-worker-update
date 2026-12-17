@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Hourly: pull the latest engine code from main and restart the worker if it changed.
+set -euo pipefail
+APP_DIR=/opt/layveo-worker
+before=$(git -C "$APP_DIR" rev-parse HEAD)
+git -C "$APP_DIR" fetch -q origin main
+after=$(git -C "$APP_DIR" rev-parse origin/main)
+[ "$before" = "$after" ] && exit 0
+git -C "$APP_DIR" reset -q --hard origin/main
+"$APP_DIR/venv/bin/pip" install -q "$APP_DIR"
+install -m 755 "$APP_DIR/deploy/server/layveo-worker-update" /usr/local/sbin/layveo-worker-update
+for unit in layveo-worker.service layveo-worker-update.service layveo-worker-update.timer; do
+  install -m 644 "$APP_DIR/deploy/server/$unit" "/etc/systemd/system/$unit"
+done
+printf 'LAYVEO_WORKER_VERSION=%s\n' "$(git -C "$APP_DIR" rev-parse --short HEAD)" > /etc/layveo-worker.version
+systemctl daemon-reload
+systemctl restart layveo-worker
+echo "Updated the Layveo worker to $(git -C "$APP_DIR" rev-parse --short HEAD)."

@@ -484,8 +484,9 @@ def test_unknown_warmup_score_ramps_instead_of_blocking():
     assert ramp_limit(box, {}, t) == 5
     assert ramp_limit(box, {"first_send_at": (t - timedelta(days=7)).isoformat()}, t) == 15
     assert ramp_limit(box, {"first_send_at": (t - timedelta(days=90)).isoformat()}, t) == 30
-    box.warmup_score = 90
-    assert ramp_limit(box, {}, t) == 30
+    box.warmup_score = 90                     # warmed up: still a gentle start, at full volume after two weeks
+    assert ramp_limit(box, {}, t) == 5
+    assert ramp_limit(box, {"first_send_at": (t - timedelta(days=14)).isoformat()}, t) == 30
     lead = person(1, "co1.com")
     lead.email, lead.verification, lead.status = "p@co1.com", "verified", "researched"
     d = preflight(caps=Caps(), requested_limit=20, ceiling=20, sender_emails=["new@x.com", "low@x.com"],

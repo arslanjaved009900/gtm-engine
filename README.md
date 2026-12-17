@@ -349,3 +349,8 @@ Account leads approve 80% of generated strategy and copy with only light edits. 
 ## Phase 2 exit criterion
 
 One pilot campaign live end to end, with a bounce rate under 2% and no human list work. The `Bounce check` workflow runs the Guardian hourly; read the bounce rate from its output or from the `guardian.check` events.
+
+## Layveo server worker
+
+Layveo's own sending, the agents' jobs and the hourly bounce check run on an always-on Layveo server
+(`gtm server-worker`). Install and operate it with [deploy/server/README.md](deploy/server/README.md).
