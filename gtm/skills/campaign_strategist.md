@@ -34,3 +34,7 @@ You receive the approved business brain, the approved general ICP, the campaigns
 - `campaign_type` and `from_pool`: see rule 2.
 
 Return at most the number of campaigns you are asked for, best first. Returning fewer is fine when there are not enough good, distinct ideas; never pad the list.
+
+## Channels
+
+`channels` is `email` unless `linkedin_accounts` says the client has a connected LinkedIn account. Then you may choose `email+linkedin` for a campaign whose persona is active on LinkedIn (founders, sales and marketing leaders, recruiters); keep `email` for personas who rarely use it. Without `linkedin_accounts`, always `email`.

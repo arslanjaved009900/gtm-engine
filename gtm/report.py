@@ -54,7 +54,7 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
             cat = row.get("category", "")
             if row.get("status") == "draft":
                 c["drafts_waiting"] += 1
-            if when is None or when < since or cat.startswith("follow_up"):
+            if when is None or when < since or cat.startswith("follow_up") or cat == "reminder":
                 continue
             if cat in NOT_A_PERSON:
                 continue
@@ -92,6 +92,7 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
                       if line.startswith("- [ ] ")] if unanswered_path.exists() else []
 
     replies = totals["replies"]
+    linkedin = linkedin_counts(client_dir, since)
     return {
         "client": client_dir.name, "from": since.isoformat(timespec="minutes"),
         "to": t.isoformat(timespec="minutes"), "days": days,
@@ -106,7 +107,31 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
                                "link": m.get("link", "")} for m in upcoming],
         "pipeline": {s: by_stage[s] for s in STAGES if by_stage[s]},
         "follow_ups_next_7d": len(due_soon), "open_questions": open_questions,
+        "linkedin": linkedin,
     }
+
+
+def linkedin_counts(client_dir: Path, since: datetime) -> dict:
+    """LinkedIn invitations sent, accepted, messages sent and replies, since `since` (all campaigns)."""
+    out = Counter(invites=0, accepted=0, messages=0, replies=0)
+    for path in sorted(Path(client_dir).glob("campaigns/*/linkedin_state.json")):
+        try:
+            leads = json.loads(path.read_text())
+        except ValueError:
+            continue
+        for row in leads.values() if isinstance(leads, dict) else []:
+            for key, field in (("invites", "invited_at"), ("accepted", "accepted_at"), ("messages", "messaged_at"),
+                               ("messages", "followed_up_at")):
+                when = _at(row.get(field, ""))
+                if when and when >= since and not (key == "accepted" and row.get("first_degree")):
+                    out[key] += 1
+        for row in _rows(path.parent / "replies.jsonl"):
+            when = _at(row.get("at", ""))
+            if row.get("channel") == "linkedin" and when and when >= since \
+                    and row.get("category") not in NOT_A_PERSON:
+                out["replies"] += 1
+                out["messages"] += row.get("status") == "answered"
+    return dict(out)
 
 
 def to_markdown(r: dict, tz: str = "UTC") -> str:
@@ -122,6 +147,10 @@ def to_markdown(r: dict, tz: str = "UTC") -> str:
              f"cancelled {r['cancelled']}.", "",
              f"The agent answered {r['answered_by_agent']} replies itself; {r['drafts_waiting']} drafts are "
              f"waiting for a person. {r['unsubscribes']} people unsubscribed.", ""]
+    li = r.get("linkedin") or {}
+    if any(li.values()):
+        lines += [f"LinkedIn: {li.get('invites', 0)} invitations sent, {li.get('accepted', 0)} accepted, "
+                  f"{li.get('messages', 0)} messages, {li.get('replies', 0)} replies.", ""]
     if r["campaigns"]:
         lines += ["## By campaign", "", "| Campaign | Replies | Positive | Meetings | Drafts waiting |",
                   "|---|---|---|---|---|"]

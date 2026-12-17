@@ -231,6 +231,16 @@ class Sequence(BaseModel):
     notes_for_reviewer: str
 
 
+class LinkedInCopy(BaseModel):
+    """LinkedIn steps for one campaign, written alongside its emails (campaigns/<c>/linkedin_copy.json)."""
+    invite_note: str = Field(description="Connection note, at most 300 characters with the placeholders filled "
+                                         "in; no links. Empty string to invite without a note.")
+    message_1: str = Field(description="First message after they accept: 40-90 words, plain text, one easy ask.")
+    message_2: str = Field(description="One follow-up if they do not answer: 20-60 words, a new angle, or empty.")
+    claims: list[Claim] = Field(description="Every factual claim in the three texts, with its proof id.")
+    notes_for_reviewer: str
+
+
 class CritiqueIssue(BaseModel):
     severity: Literal["block", "warn"]
     rule: str
@@ -317,6 +327,9 @@ class PlannedCampaign(BaseModel):
                     "standing pain; lead_pool: re-targets one of the lead_pools, with no new search.")
     from_pool: str = Field(description="The pool_id this campaign uses when campaign_type is lead_pool; "
                                        "otherwise an empty string.")
+    channels: Literal["email", "email+linkedin"] = Field(
+        "email", description="email+linkedin adds LinkedIn invites and messages; only when linkedin_accounts "
+                             "says the client has a connected LinkedIn account.")
 
 
 class CampaignPlan(BaseModel):
@@ -350,6 +363,14 @@ class ReplyDecision(BaseModel):
                                           "lead clearly accepted or asked for; empty otherwise.")
     unanswered_question: str = Field(description="The lead's question, in one line, when neither the business "
                                                  "brain nor the reply's knowledge passages answer it; empty otherwise.")
+    meeting_action: Literal["none", "reschedule", "cancel"] = Field(
+        "none", description="Only when calendar.meeting_booked is set: 'reschedule' when they ask to move the meeting, "
+                            "'cancel' when they call it off; 'none' otherwise.")
+    sensitive: Literal["none", "pricing", "legal", "hostile", "existing_customer", "unsure"] = Field(
+        "none", description="Why a person must answer this one: pricing the brain does not cover, a legal matter, "
+                            "a hostile reply, an existing customer, or you are unsure. 'none' otherwise.")
+    return_date: str = Field("", description="out_of_office only: the date they are back, as YYYY-MM-DD, when the "
+                                             "message gives one; empty otherwise.")
 
 
 class ReplyDecisions(BaseModel):

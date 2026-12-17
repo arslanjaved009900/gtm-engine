@@ -137,6 +137,11 @@ class Calendar(Protocol):
 
     def book(self, slot: Slot, *, title: str, description: str, attendee: str) -> dict: ...
 
+    # Optional (the meeting care in gtm/meetings.py checks with hasattr):
+    #   event(event_id) -> {"status": "confirmed"|"cancelled", "start", "end", "attendees": {email: response}}
+    #                      or None when the event was deleted
+    #   move(event_id, slot) -> dict      cancel(event_id) -> None
+
 
 def _ts(s: str) -> datetime:
     """ISO time from any calendar API: 'Z' or an offset, any fraction of a second (Graph sends 7 digits),
@@ -168,8 +173,13 @@ class _OAuth:
         self._exp = datetime.now(UTC) + timedelta(seconds=int(body.get("expires_in", 3600)) - 120)
         return self._token
 
-    def call(self, method: str, url: str, **kw) -> dict:
-        r = self.http.request(method, url, headers={"Authorization": f"Bearer {self.token()}"}, **kw)
+    def call(self, method: str, url: str, *, missing_ok: bool = False, headers: dict | None = None,
+             **kw) -> dict | None:
+        """One API call. With `missing_ok`, a deleted or unknown item (404, 410) returns None."""
+        r = self.http.request(method, url, headers={"Authorization": f"Bearer {self.token()}", **(headers or {})},
+                              **kw)
+        if missing_ok and r.status_code in (404, 410):
+            return None
         if r.status_code >= 400:
             raise ProviderError(f"Calendar {method} {url.split('?')[0]} failed ({r.status_code}): {r.text[:300]}")
         return r.json() if r.content else {}
@@ -201,6 +211,31 @@ class GoogleCalendar:
         ev = self.auth.call("POST", f"{self.API}/calendars/{self.calendar_id}/events"
                                     "?sendUpdates=all&conferenceDataVersion=1", json=body)
         return {"event_id": ev.get("id", ""), "link": ev.get("hangoutLink") or ev.get("htmlLink", "")}
+
+    def _event_url(self, event_id: str) -> str:
+        from urllib.parse import quote
+        return f"{self.API}/calendars/{self.calendar_id}/events/{quote(event_id, safe='')}"
+
+    def event(self, event_id: str) -> dict | None:
+        """The booked event as it is now, or None when it was deleted."""
+        ev = self.auth.call("GET", self._event_url(event_id), missing_ok=True)
+        if ev is None:
+            return None
+        return {"status": "cancelled" if ev.get("status") == "cancelled" else "confirmed",
+                "start": _ts((ev.get("start") or {}).get("dateTime") or "1970-01-01T00:00:00Z"),
+                "end": _ts((ev.get("end") or {}).get("dateTime") or "1970-01-01T00:00:00Z"),
+                "attendees": {(a.get("email") or "").lower(): a.get("responseStatus", "needsAction")
+                              for a in ev.get("attendees") or []}}
+
+    def move(self, event_id: str, slot: Slot) -> dict:
+        """Move the event to another slot; Google emails the attendee the new time."""
+        ev = self.auth.call("PATCH", self._event_url(event_id) + "?sendUpdates=all", json={
+            "start": {"dateTime": slot.start.isoformat()}, "end": {"dateTime": slot.end.isoformat()}}) or {}
+        return {"event_id": ev.get("id", event_id), "link": ev.get("hangoutLink") or ev.get("htmlLink", "")}
+
+    def cancel(self, event_id: str) -> None:
+        """Delete the event; Google emails the attendee a cancellation. Already gone is fine."""
+        self.auth.call("DELETE", self._event_url(event_id) + "?sendUpdates=all", missing_ok=True)
 
 
 class MicrosoftCalendar:
@@ -240,6 +275,33 @@ class MicrosoftCalendar:
             "isOnlineMeeting": True, "onlineMeetingProvider": "teamsForBusiness"})
         return {"event_id": ev.get("id", ""), "link": (ev.get("onlineMeeting") or {}).get("joinUrl")
                 or ev.get("webLink", "")}
+
+    def event(self, event_id: str) -> dict | None:
+        """The booked event as it is now (times in UTC), or None when it was deleted."""
+        ev = self.auth.call("GET", f"{self._me()}/events/{event_id}", missing_ok=True,
+                            headers={"Prefer": 'outlook.timezone="UTC"'})
+        if ev is None:
+            return None
+        responses = {"accepted": "accepted", "declined": "declined", "tentativelyAccepted": "tentative"}
+        return {"status": "cancelled" if ev.get("isCancelled") else "confirmed",
+                "start": _ts((ev.get("start") or {}).get("dateTime") or "1970-01-01T00:00:00"),
+                "end": _ts((ev.get("end") or {}).get("dateTime") or "1970-01-01T00:00:00"),
+                "attendees": {((a.get("emailAddress") or {}).get("address") or "").lower():
+                              responses.get((a.get("status") or {}).get("response", ""), "needsAction")
+                              for a in ev.get("attendees") or []}}
+
+    def move(self, event_id: str, slot: Slot) -> dict:
+        """Move the event to another slot; Outlook sends the attendee the update."""
+        ev = self.auth.call("PATCH", f"{self._me()}/events/{event_id}", json={
+            "start": {"dateTime": slot.start.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"},
+            "end": {"dateTime": slot.end.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"}}) or {}
+        return {"event_id": ev.get("id", event_id), "link": (ev.get("onlineMeeting") or {}).get("joinUrl")
+                or ev.get("webLink", "")}
+
+    def cancel(self, event_id: str) -> None:
+        """Cancel the event; Outlook sends the attendee a cancellation. Already gone is fine."""
+        self.auth.call("POST", f"{self._me()}/events/{event_id}/cancel", missing_ok=True,
+                       json={"comment": "Cancelled at your request."})
 
 
 def calendar_from_env(rules: BookingRules, client: str) -> Calendar | None:
@@ -301,17 +363,27 @@ class MeetingBook:
                 return m
         return None
 
-    def add(self, email: str, slot: Slot, info: dict, *, campaign: str, title: str) -> dict:
+    def add(self, email: str, slot: Slot, info: dict, *, campaign: str, title: str,
+            thread: dict | None = None) -> dict:
+        """A booked meeting. `thread` is the conversation it came from ({reply_to_id, eaccount, subject,
+        channel}), so reminders and changes are answered in the same thread."""
         m = {"email": email.lower(), "campaign": campaign, "title": title, "start": slot.start.isoformat(),
-             "end": slot.end.isoformat(), "status": "booked", "booked_at": now(), **info}
+             "end": slot.end.isoformat(), "status": "booked", "booked_at": now(), **info,
+             **({"thread": thread} if thread else {}), "reminders_sent": []}
         self.meetings.append(m)
         self.offers.pop(email.lower(), None)
         self.save()
         return m
 
+    def upcoming(self, at: datetime, days: int = 14) -> list[dict]:
+        """Booked (or moved) meetings that start between now and `days` ahead."""
+        until = at + timedelta(days=days)
+        return [m for m in self.meetings if m["status"] in ("booked", "rescheduled")
+                and at < _ts(m["start"]) <= until]
+
     def ended_unanswered(self, at: datetime) -> list[dict]:
         """Booked meetings that have ended and still need 'did they show up?'."""
-        return [m for m in self.meetings if m["status"] == "booked" and _ts(m["end"]) <= at]
+        return [m for m in self.meetings if m["status"] in ("booked", "rescheduled") and _ts(m["end"]) <= at]
 
 
 # --------------------------------------------------------------------------- connecting a calendar

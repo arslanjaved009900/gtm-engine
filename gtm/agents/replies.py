@@ -15,8 +15,14 @@ def handle_replies(llm: LLM, settings: Settings, brain: BusinessBrain, replies: 
         "Classify every reply and write the answer where one is needed. "
         "Return one decision per reply, using its reply_id.",
     ])
-    return llm.structured(system=skill("reply_handler"), prompt=prompt,
-                          schema=ReplyDecisions, effort=settings.effort["replies"])
+    out = llm.structured(system=skill("reply_handler"), prompt=prompt,
+                         schema=ReplyDecisions, effort=settings.effort["replies"])
+    for d in out.decisions:
+        # Sensitive replies (pricing, legal, hostile, existing customer, unsure) always wait for a person,
+        # whatever the Reply Handler's mode: never sent on their own, even after promotion.
+        if getattr(d, "sensitive", "none") != "none":
+            d.needs_human = True
+    return out
 
 
 def write_follow_up(llm: LLM, settings: Settings, brain: BusinessBrain, follow_up: dict,
