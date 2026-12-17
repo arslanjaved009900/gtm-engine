@@ -1,0 +1,6 @@
+[Unit]
+Description=Update the Layveo server worker from the main branch
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/layveo-worker-update

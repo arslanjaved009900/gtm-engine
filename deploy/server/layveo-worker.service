@@ -1,0 +1,25 @@
+[Unit]
+Description=Layveo server worker (jobs, sending, bounce checks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=layveo
+Group=layveo
+EnvironmentFile=/etc/layveo-worker.env
+EnvironmentFile=-/etc/layveo-worker.version
+ExecStart=/opt/layveo-worker/venv/bin/gtm server-worker
+Restart=always
+RestartSec=10
+TimeoutStopSec=2400
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/layveo-worker
+WorkingDirectory=/var/lib/layveo-worker
+
+[Install]
+WantedBy=multi-user.target

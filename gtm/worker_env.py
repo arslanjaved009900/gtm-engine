@@ -1,9 +1,12 @@
 """Load the API keys and settings saved on the GTM Engine admin page (app.layveo.com/admin/keys) into a
-GitHub Actions job.
+GitHub Actions job, and talk to the gtm-engine-worker gateway.
 
 No secret is stored in GitHub. The job asks GitHub for an OIDC identity token (needs
 `permissions: id-token: write`) and sends it to the gtm-engine-worker Edge Function, which
 checks it really comes from this repository's main branch and returns the keys.
+
+A Layveo server (gtm/server_worker.py) signs in with its own token instead: GTM_WORKER_TOKEN, made once on
+Admin → Server workers and kept in /etc/layveo-worker.env. The gateway stores only its SHA-256 hash.
 
     python -m gtm.worker_env     # writes the keys to $GITHUB_ENV, masked in the logs
 """
@@ -32,12 +35,19 @@ def _oidc_token() -> str:
     return r.json()["value"]
 
 
+def _bearer() -> str:
+    """A Layveo server's token (GTM_WORKER_TOKEN, made on Admin → Server workers) or, inside GitHub Actions,
+    GitHub's identity token."""
+    token = os.environ.get("GTM_WORKER_TOKEN", "").strip()
+    return token or _oidc_token()
+
+
 def call(action: str, **body) -> dict:
     url = os.environ.get("GTM_WORKER_URL")
     if not url:
         raise SystemExit("Set GTM_WORKER_URL to the gtm-engine-worker function URL.")
     r = httpx.post(url, json={"action": action, **body}, timeout=60,
-                   headers={"Authorization": f"Bearer {_oidc_token()}"})
+                   headers={"Authorization": f"Bearer {_bearer()}"})
     if r.status_code != 200:
         raise SystemExit(f"Worker gateway refused {action}: {r.status_code} {r.text[:200]}")
     return r.json()

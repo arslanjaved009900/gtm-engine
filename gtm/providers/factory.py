@@ -27,10 +27,16 @@ SENDER_KEYS = {"instantly": "INSTANTLY_API_KEY", "smartlead": "SMARTLEAD_API_KEY
 
 
 def sender_mode(client: str) -> str:
-    """'instantly' (default), 'native' (our own SMTP/IMAP sender, "Layveo built-in") or 'smartlead', per
-    client via GTM_SENDER_<CLIENT>. An unknown value falls back to Instantly, as before."""
-    mode = (optional_secret("GTM_SENDER", client) or "instantly").strip().lower()
-    return mode if mode in SENDER_MODES else "instantly"
+    """'instantly', 'native' (our own SMTP/IMAP sender, "Layveo") or 'smartlead', per client via
+    GTM_SENDER_<CLIENT>. With no choice saved: 'native' for a client that has mailboxes and no Instantly key,
+    otherwise 'instantly'. An unknown value falls back to Instantly, as before."""
+    chosen = (optional_secret("GTM_SENDER", client) or "").strip().lower()
+    if not chosen:
+        # Nothing chosen yet: a client with only its own mailboxes sends through Layveo (the app's default);
+        # anyone else keeps Instantly, as before.
+        has_boxes = bool(optional_secret("MAILBOXES", client))
+        chosen = "native" if has_boxes and not optional_secret("INSTANTLY_API_KEY", client) else "instantly"
+    return chosen if chosen in SENDER_MODES else "instantly"
 
 
 def smartlead_sender(client: str):
@@ -62,8 +68,15 @@ def native_sender(client: str, settings: Settings):
     raw = optional_secret("MAILBOXES", client)
     if not raw:
         return None
-    return NativeSender(settings.data_dir / client / "native", mailboxes_from_json(raw),
-                        unsubscribe_url=os.environ.get("GTM_UNSUBSCRIBE_URL", ""))
+    from gtm.domain_auth import DomainChecks
+    from gtm.providers.native import DOMAIN_DAILY_CAP
+    state = settings.data_dir / client / "native"
+    state.mkdir(parents=True, exist_ok=True)
+    cap = os.environ.get("GTM_DOMAIN_DAILY_CAP", "").strip()
+    return NativeSender(state, mailboxes_from_json(raw),
+                        unsubscribe_url=os.environ.get("GTM_UNSUBSCRIBE_URL", ""),
+                        domain_checks=DomainChecks(state),
+                        domain_daily_cap=int(cap) if cap.isdigit() else DOMAIN_DAILY_CAP)
 
 
 def build_providers(client: str, settings: Settings, *, strict: bool = False) -> Built:
