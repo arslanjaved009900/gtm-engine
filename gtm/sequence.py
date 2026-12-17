@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from gtm.leads import Lead, LeadStore, contact_key, now
+from gtm.leads import Lead, LeadStore, contact_key, now, remember_images
 
 log = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -1187,6 +1187,7 @@ class SequenceRunner:
             lirow.update(stage="skipped", stop_reason="LinkedIn profile not found")
             return "skipped: LinkedIn profile not found", "", ""
         m = Unipile.member(profile)
+        remember_images(ctx.dir, lead, Unipile.photo(profile), Unipile.company_logo(profile))
         if not m["id"]:
             return "skipped: LinkedIn profile not found", "", ""
         lirow.update(provider_id=m["id"], member_id=m["member_id"], public_id=m["public_identifier"] or pid)

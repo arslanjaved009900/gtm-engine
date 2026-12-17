@@ -276,3 +276,34 @@ def test_signal_scout_searches_without_ai_and_keeps_the_people_for_scoring(setti
     assert LeadStore(d).load() == []                              # nobody added unscored
     assert load_state(d).get("backlog")                           # kept to score once there is credit
     assert "scoring the people its signals found" in ap.ai_waiting["signals-agent"]
+
+
+# --------------------------------------------------------------------------- a fallback provider answers
+class FakeFallback(FakeLLM):
+    label, model, cost_usd = "DeepSeek", "deepseek-chat", 0.0
+
+    def __init__(self, answers=None):
+        super().__init__(answers or {})
+        from collections import Counter
+        self.cost_by_task = Counter()
+
+
+def test_with_a_working_fallback_the_run_keeps_writing_and_says_who_wrote(client, settings, campaign_icp):
+    from gtm.llm_fallback import FallbackLLM
+    folder = agent_campaign(client)
+    claude, fb = Broke(), FakeFallback({"CampaignICP": [campaign_icp]})
+    llm = FallbackLLM(claude, fb)
+    r = Autopilot(make_pipe(client, settings, llm), cfg()).run()
+    assert claude.calls == 1 and fb.calls                 # Claude asked once, then the fallback did the work
+    note = r.note()
+    assert note.startswith("Claude is out of credit; writing with DeepSeek (deepseek-chat) instead.")
+    assert note.count("writing with DeepSeek") == 1
+    assert AI_CREDIT_TEXT not in note and not llm.out_of_credit
+    st = json.loads((client.dir / "autopilot" / "status.json").read_text())
+    assert st["last_report"]["notes"] == ["Claude is out of credit; writing with DeepSeek (deepseek-chat) instead"]
+    assert not any("out of credit" in w for w in agentspec.state(folder)["waiting"])
+    from gtm.chat import outbox
+    assert sum("writing with DeepSeek" in m["text"] for m in outbox(client)) == 1
+
+
+AI_CREDIT_TEXT = "the Anthropic account to have credit again"

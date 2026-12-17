@@ -511,6 +511,8 @@ def _lead_from_preview(p: dict, apollo: bool = False) -> Lead:
                 title=str(p.get("title") or ""), linkedin_url=str(p.get("linkedin_url") or "").strip(),
                 location=str(p.get("location") or ""), company_name=str(p.get("company") or ""),
                 company_domain=_domain(p.get("domain") or ""), company_info=info,
+                photo_url=p.get("photo_url") or p.get("photo") or "",
+                company_logo_url=p.get("logo_url") or p.get("company_logo_url") or "",
                 email=str(p.get("email") or "").strip().lower(), fit_score=100, fit_reasons=[KEPT])
 
 

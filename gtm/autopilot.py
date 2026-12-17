@@ -262,9 +262,10 @@ class RunReport:
     actions: list[str] = field(default_factory=list)
     waiting: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)      # e.g. which AI provider wrote while Claude could not
 
     def note(self) -> str:
-        parts = []
+        parts = [n + "." for n in dict.fromkeys(self.notes)]
         if self.actions:
             parts.append("Done: " + "; ".join(self.actions[:12]) + ("; ..." if len(self.actions) > 12 else ""))
         if self.waiting:
@@ -352,12 +353,13 @@ class Autopilot:
         self._book_run()
         self.state["last_run"] = now()
         self.state["last_report"] = {"actions": self.report.actions, "waiting": list(dict.fromkeys(self.report.waiting)),
-                                     "errors": self.report.errors}
+                                     "errors": self.report.errors, "notes": list(dict.fromkeys(self.report.notes))}
         self.state_path.write_text(json.dumps(self.state, indent=2))
         from gtm.agentspec import review, write_stats
         review(self)                                       # activity feed lines and the agents' suggestions
         write_stats(self.store.dir, self.campaigns())      # the Agents list's numbers, every run
-        lines = [f"## {now()}", *(f"- {a}" for a in self.report.actions),
+        lines = [f"## {now()}", *(f"- note: {n}" for n in dict.fromkeys(self.report.notes)),
+                 *(f"- {a}" for a in self.report.actions),
                  *(f"- waiting: {w}" for w in dict.fromkeys(self.report.waiting)),
                  *(f"- problem: {e}" for e in self.report.errors), ""]
         log_path = self.state_path.parent / "log.md"
@@ -505,6 +507,20 @@ class Autopilot:
         post(self.store, "autopilot", f"The Anthropic account is out of credit, so the AI steps wait until it is "
              f"topped up in the Claude Console (Plans & Billing). Meanwhile {NO_AI_GOES_ON}.", to="you", dedupe=True)
 
+    def _report_fallback(self) -> None:
+        """Claude could not answer and the fallback provider (ChatGPT or DeepSeek) wrote instead: say so once."""
+        notices = [n for n in (getattr(self.pipe.llm, "notices", None) or []) if isinstance(n, str)]
+        for line in notices:
+            if line not in self.report.notes:
+                self.report.notes.append(line)
+        for line in notices:
+            if self.no_ai or "instead" not in line:      # only the switch for the whole run is worth a message
+                continue
+            fix = ("Top up the Anthropic account in the Claude Console (Plans & Billing) to go back to Claude."
+                   if "credit" in line else "Check the Claude key on the GTM Engine page to go back to Claude.")
+            from gtm.chat import post
+            post(self.store, "autopilot", f"{line}. {fix}", to="you", dedupe=True)
+
     # ------------------------------------------------------------------ main loop
     def run(self) -> RunReport:
         # Switched off, the agents still read the chat, answer replies and protect the inboxes; they
@@ -549,6 +565,7 @@ class Autopilot:
                 from gtm.chat import post
                 post(self.store, "autopilot", f"Paused: {exc}.", to="you", dedupe=True)
         finally:
+            self._report_fallback()
             self._report_ai()
             if not self.cfg.enabled and not self.report.actions:
                 self._wait_all("autopilot is off: the agents act on your commands in the chat")
