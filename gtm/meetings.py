@@ -104,7 +104,8 @@ def deliver(ap, campaign: str, *, email: str, thread: dict, text: str, kind: str
            "summary": summary, "answer": text, "needs_human": False, "status": "draft",
            "subject": thread.get("subject", ""), "reply_to_id": thread.get("reply_to_id", ""),
            "eaccount": thread.get("eaccount", ""), "channel": channel}
-    if ap.cfg.reply_mode == "send":
+    from gtm.agentspec import may_answer
+    if may_answer(ap, campaign):
         try:
             if channel == "email":
                 sender = ap._sender()

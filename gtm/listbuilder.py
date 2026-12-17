@@ -97,7 +97,8 @@ class ListBuilder:
     def __init__(self, *, client: str, campaign: str, leads: LeadStore, source: PeopleSource,
                  enrichers: list[Enricher], verifier: Verifier, events: EventLog,
                  suppression: Suppression, known_keys: set[str], known_emails: set[str],
-                 max_per_company: int, companies=None, prequalify=None, unverified_ok: bool = False):
+                 max_per_company: int, companies=None, prequalify=None, unverified_ok: bool = False,
+                 blocked: set[str] | None = None):
         self.client, self.campaign = client, campaign
         self.leads, self.source, self.enrichers, self.verifier = leads, source, enrichers, verifier
         self.events, self.suppression = events, suppression
@@ -105,6 +106,13 @@ class ListBuilder:
         self.max_per_company = max_per_company
         self.companies, self.prequalify = companies, prequalify
         self.unverified_ok = unverified_ok           # LinkedIn-only: no email goes out, so no verifier is needed
+        self.blocked = blocked or set()              # an agent's people the client rejected (gtm/agentspec.py)
+
+    def _rejected_by_client(self, lead: Lead) -> bool:
+        if not self.blocked:
+            return False
+        from gtm.agentspec import lead_keys
+        return bool(lead_keys(lead) & self.blocked)
 
     def _emit(self, type: str, **data) -> None:
         self.events.emit(type, client=self.client, campaign=self.campaign, actor="list_builder", data=data)
@@ -141,6 +149,8 @@ class ListBuilder:
                 keys.add(lead.key)
                 reason = self.suppression.blocks(lead)
                 haystack = f"{lead.title} {lead.company_name}".lower()
+                if not reason and self._rejected_by_client(lead):
+                    reason = "rejected by you"
                 if not reason and any(k in haystack for k in exclude):
                     reason = "excluded keyword"
                 if not reason and (not lead.first_name or not (lead.company_domain or lead.linkedin_url)):
@@ -210,6 +220,10 @@ class ListBuilder:
                 lead.reject(reason)
                 report.reject(reason)
                 continue
+            if self._rejected_by_client(lead):
+                lead.reject("rejected by you")
+                report.reject("rejected by you")
+                continue
             self.known_emails.add(email)
             lead.email = email
             lead.move("enriched")
@@ -243,12 +257,15 @@ class ListBuilder:
         if counts:
             self._emit("list.verified", **counts)
 
-    def run(self, filters: SearchFilters, brief: CampaignBrief, limit: int, enrich: bool = True) -> ListReport:
+    def run(self, filters: SearchFilters, brief: CampaignBrief, limit: int, enrich: bool = True,
+            search: bool = True) -> ListReport:
         """Search, describe, score, then (with `enrich`) look up and verify emails. `enrich=False` is the
-        segment check: it finds and scores a sample and pays for no email lookup."""
+        segment check: it finds and scores a sample and pays for no email lookup. `search=False` only works
+        on the people already found (an agent whose sourcing is off)."""
         report = ListReport()
         all_leads = self.leads.load()
-        self.search(filters, limit, all_leads, report)
+        if search:
+            self.search(filters, limit, all_leads, report)
         self.leads.save(all_leads)                       # checkpoint before spending credits
         fresh = [lead for lead in all_leads if lead.status == "found" and not lead.email and lead.fit_score is None]
         if fresh and self.companies is not None:        # company facts, so scoring has something to go on

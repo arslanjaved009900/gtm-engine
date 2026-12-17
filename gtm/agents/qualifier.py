@@ -16,8 +16,10 @@ def lead_row(lead: Lead) -> dict:
             "domain": lead.company_domain, **lead.company_info}
 
 
-def assess(llm: LLM, settings: Settings, icp: CampaignICP, leads: list[Lead]) -> list[LeadAssessment]:
+def assess(llm: LLM, settings: Settings, icp: CampaignICP, leads: list[Lead],
+           instructions: str = "") -> list[LeadAssessment]:
     prompt = "\n\n".join([
+        *([instructions] if instructions else []),
         block("campaign_icp", icp.model_dump(include={
             "campaign_name", "segment_definition", "persona_role", "persona_titles", "trigger",
             "scoring", "disqualifiers", "perfect_fit_description"})),

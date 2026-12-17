@@ -61,7 +61,8 @@ CONNECTED = ("accepted", "messaged", "followed_up")
 # accepted) only end the LinkedIn steps.
 PATH_STOPS = {"replied": "replied", "owner_wrote": "the account owner is writing to them by hand",
               "unsubscribed or not interested": "unsubscribed or not interested",
-              "lead no longer in the list": "no longer in the list"}
+              "lead no longer in the list": "no longer in the list",
+              "already a connection": "already a LinkedIn connection (skip my connections is on)"}
 TEMPLATES = {
     "linkedin_only": "LinkedIn only: invite → message → follow-up",
     "linkedin_then_email": "LinkedIn first, email if not accepted",
@@ -561,6 +562,11 @@ class SequenceRunner:
             return None
         if not LaunchRecord(cdir).load().get("sequence_started_at"):
             return None
+        from gtm import agentspec
+        if agentspec.paused(cdir):                     # an agent the person paused: no step runs, no one enters
+            self._wait(f"{name}: {agentspec.PAUSED_WAIT}")
+            return None
+        gate = agentspec.ContactGate(cdir)
         store = LeadStore(cdir)
         all_leads = store.load()
         ctx = Ctx(name, cdir, seq, {x.email.lower(): x for x in all_leads if x.email},
@@ -577,7 +583,7 @@ class SequenceRunner:
         t, entered = self.now(), 0
         for lead in all_leads:
             email = lead.email.lower()
-            if not email or email in ctx.state or lead.status not in ready:
+            if not email or email in ctx.state or lead.status not in ready or not gate.allows(lead):
                 continue
             ctx.state[email] = {"node": ctx.seq["start"], "entered_at": _iso(t), "since": _iso(t), "history": [],
                                 "done": False, "stop_reason": "",
@@ -745,6 +751,9 @@ class SequenceRunner:
         driven = hasattr(sender, "send_step")
         if not driven and row.get("email_added"):
             return (f"handled by {platform}", "")
+        if not self._caps().allows(ctx.name, "email"):
+            self._wait(f"{ctx.name}: today's email limit for this agent is reached; more go out tomorrow")
+            return None
         if not self.store.is_approved("sequence", ctx.name):
             self._wait(f"{ctx.name}: a person to approve the emails")
             return None
@@ -775,6 +784,7 @@ class SequenceRunner:
             self.ap.report.errors.append(f"email step for {email} in {ctx.name}: {exc}"[:300])
             return None
         row["email_added"] = True
+        self._caps().spend(ctx.name, "email")
         return (result, "email")
 
     # ----- LinkedIn --------------------------------------------------------------------
@@ -826,6 +836,7 @@ class SequenceRunner:
             budget[acc_id] = {k: self.li._share(self.li.book.left(acc, k, t), acc, t)
                               for k in ("invite", "message", "visit", "follow", "like")}
         from gtm.linkedin import GAP_SECONDS, MAX_SLEEP_PER_RUN, in_hours
+        caps = self._caps()                                # an agent's own daily limits
         first = True
         while plan:
             if not first:
@@ -837,7 +848,9 @@ class SequenceRunner:
             first = False
             for acc_id in list(plan):
                 acc, acts, left = self.li.accts[acc_id], plan[acc_id], budget[acc_id]
-                while acts and left[KIND[acts[0][0].seq["nodes"][acts[0][2]]["type"]]] <= 0:
+                def _kind(a):
+                    return KIND[a[0].seq["nodes"][a[2]]["type"]]
+                while acts and (left[_kind(acts[0])] <= 0 or not caps.allows(acts[0][0].name, _kind(acts[0]))):
                     acts.pop(0)                            # today's share for that kind is used: next run
                 if not acts or self.li.book.entry(acc, self.now())["status"] != "ok" \
                         or acc_id in self.li.throttled or not in_hours(acc, self.now()):
@@ -847,6 +860,7 @@ class SequenceRunner:
                 used = self._li_step(acc, ctx, email, nid)
                 if used:
                     left[used] -= 1
+                    caps.spend(ctx.name, used)
                 row = ctx.state.get(email) or {}
                 if row.get("node") != nid and not row.get("done"):
                     before = len(self.queue)
@@ -856,6 +870,12 @@ class SequenceRunner:
                             acts.append(item)
                 if self.li.book.entry(acc, self.now())["status"] != "ok":
                     plan.pop(acc_id, None)
+
+    def _caps(self):
+        from gtm.agentspec import DailyLeft
+        if getattr(self, "_daily", None) is None:
+            self._daily = DailyLeft(self.dir, self.now())
+        return self._daily
 
     def _account_for(self, ctx: Ctx, email: str) -> str:
         """The lead's LinkedIn account: the one it already has, else the campaign's least busy one."""
@@ -951,6 +971,10 @@ class SequenceRunner:
             return "skipped: LinkedIn profile not found", "", ""
         lirow.update(provider_id=m["id"], member_id=m["member_id"], public_id=m["public_identifier"] or pid)
         if m["network_distance"] == "FIRST_DEGREE" and lirow.get("stage") in (None, "", "queued"):
+            from gtm.agentspec import setting
+            if setting(ctx.dir, "skip_connections"):     # an agent told to leave the account's connections alone
+                self.li._stop(lirow, "already a connection")
+                return "skipped: already a LinkedIn connection", "", ""
             lirow.update(stage="accepted", accepted_at=_iso(t), first_degree=True)
         if kind == "linkedin_visit":
             token = Unipile.visit_token(profile)

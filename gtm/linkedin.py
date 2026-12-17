@@ -439,7 +439,11 @@ class LinkedInRunner:
         return out
 
     def _campaign_accounts(self, name: str) -> list[dict]:
+        from gtm.agentspec import linkedin_accounts
         chosen = channels(self._cdir(name))["linkedin"].get("accounts") or []
+        only = linkedin_accounts(self._cdir(name))     # an agent's chosen senders ([] = all)
+        if only:
+            chosen = [a for a in chosen if a in only] or only
         return [a for a in self.accts.values() if a["enabled"] and (not chosen or a["account_id"] in chosen)
                 and (self.book.data.get(a["account_id"]) or {}).get("status") != "disconnected"]
 
@@ -447,7 +451,9 @@ class LinkedInRunner:
     def _queue(self, name: str) -> None:
         """Add the campaign's ready leads: after their first email, or at once when LinkedIn runs alone."""
         from gtm.operator import LaunchRecord
+        from gtm.agentspec import ContactGate
         cdir, st, t = self._cdir(name), self._state(name), self.now()
+        gate = ContactGate(cdir)
         li = channels(cdir)["linkedin"]
         email_on = email_enabled(cdir)
         active = LaunchRecord(cdir).load().get("status") == "active"
@@ -462,6 +468,8 @@ class LinkedInRunner:
                 continue
             row = st.get(email)
             if row and not (row.get("stage") == "queued" and row.get("account_id") not in load):
+                continue
+            if not gate.allows(lead):
                 continue
             if email_on:
                 if lead.status != "uploaded" or not active:
@@ -641,6 +649,7 @@ class LinkedInRunner:
             brain = self.store.load("brain", BusinessBrain)
             cal, kb = self._calendar(brain), Knowledge(self.dir)
             leads = self._leads(name)
+            told = ap.pipe._instructions(name)
             for k in range(0, len(items), 15):
                 ap._check_budget(limits=False)
                 batch, shown, prompt_items = items[k:k + 15], {}, []
@@ -652,6 +661,8 @@ class LinkedInRunner:
                             "text": i["text"], "calendar": context, "channel": "linkedin"}
                     if kb:
                         item["knowledge"] = kb.search(i["text"])
+                    if told:
+                        item["customer_instructions"] = told
                     prompt_items.append(item)
                 decisions = {d.reply_id: d for d in
                              handle_replies(ap.pipe.llm, ap.pipe.settings, brain, prompt_items).decisions}
@@ -690,7 +701,8 @@ class LinkedInRunner:
             ap._suppress(email)
             row["status"] = "suppressed"
         if d.category in ANSWERED and d.answer.strip():
-            if ap.cfg.reply_mode == "send" and not d.needs_human:
+            from gtm.agentspec import may_answer
+            if may_answer(ap, name) and not d.needs_human:
                 row["status"] = "queued"               # sent below, inside the account's working hours
             else:
                 row["status"] = "draft"
@@ -726,7 +738,8 @@ class LinkedInRunner:
 
     def _send_answers(self) -> None:
         """Answers waiting to go out on LinkedIn: queued here in send mode, and (without gtm/approvals.py)
-        drafts approved in the app."""
+        drafts approved in the app. A paused agent's queued answers become drafts for a person."""
+        from gtm.agentspec import paused as paused_agent
         t = self.now()
         usable = {a["account_id"]: a for a in self._usable()}
         for name in self.ap.campaigns():
@@ -741,7 +754,10 @@ class LinkedInRunner:
                 except ValueError:
                     out.append(line)
                     continue
-                if row.get("channel") == "linkedin" and row.get("status") in SENT_HERE \
+                if row.get("channel") == "linkedin" and row.get("status") == "queued" and paused_agent(self._cdir(name)):
+                    row.update(status="draft", note="the agent was paused before this answer went out")
+                    changed = True
+                elif row.get("channel") == "linkedin" and row.get("status") in SENT_HERE \
                         and row.get("chat_id"):
                     acc = usable.get(row.get("account_id"))
                     text = (row.get("approved_text") or row.get("answer") or "").strip()
@@ -777,6 +793,10 @@ class LinkedInRunner:
         from gtm.operator import LaunchRecord
         ap, cdir = self.ap, self._cdir(name)
         if not ap.cfg.enabled:
+            return False
+        from gtm import agentspec
+        if agentspec.paused(cdir):
+            self._wait(f"{name}: {agentspec.PAUSED_WAIT}")
             return False
         if email_enabled(cdir):
             if LaunchRecord(cdir).load().get("status") != "active":
@@ -875,6 +895,8 @@ class LinkedInRunner:
             self._accepted(acc)
         if not ready:
             return
+        from gtm.agentspec import DailyLeft
+        caps = DailyLeft(self.dir, t)              # an agent's own daily limits, under the account's caps
         plan: dict[str, list] = {}
         budget: dict[str, dict] = {}
         for acc in self._usable():
@@ -896,7 +918,9 @@ class LinkedInRunner:
             for acc_id in list(plan):
                 acc = self.accts[acc_id]
                 acts, left = plan[acc_id], budget[acc_id]
-                while acts and left["invite" if acts[0][4] == "invite" else "message"] <= 0:
+                def _kind(a):
+                    return "invite" if a[4] == "invite" else "message"
+                while acts and (left[_kind(acts[0])] <= 0 or not caps.allows(acts[0][2], _kind(acts[0]))):
                     acts.pop(0)
                 if not acts or self.book.entry(acc, self.now())["status"] != "ok" or not in_hours(acc, self.now()):
                     plan.pop(acc_id)
@@ -906,6 +930,7 @@ class LinkedInRunner:
                 spent = self._do(acc, name, email, kind, li, copy)
                 if spent:
                     left[spent] -= 1
+                    caps.spend(name, spent)
                 if kind == "invite" and self._state(name)[email].get("stage") == "accepted":
                     acts.insert(0, (0, "", name, email, "message_1"))     # already connected: message now
                 if self.book.entry(acc, self.now())["status"] != "ok":
@@ -961,6 +986,10 @@ class LinkedInRunner:
             row.update(stage="skipped", stop_reason="LinkedIn profile not found")
             return ""
         if m["network_distance"] == "FIRST_DEGREE":
+            from gtm.agentspec import setting
+            if setting(self._cdir(name), "skip_connections"):   # an agent told to leave connections alone
+                self._stop(row, "already a connection")
+                return ""
             row.update(stage="accepted", accepted_at=_iso(t), first_degree=True)   # message at once, no invite
             return ""
         if m["pending"]:
