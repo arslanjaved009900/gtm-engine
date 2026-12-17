@@ -2,10 +2,13 @@
 
 Each run (queued hourly by the app, or right after a person acts on the page) does, in order:
 
-  1. Replies      Reply Handler reads new replies, stops and blocklists unsubscribes, marks interest
-                  in Instantly, and answers (or saves a draft, per settings).
-  2. Guard        Deliverability Guardian checks every live campaign (throttle or pause).
-  3. Analyze      Performance Analyst, at most once a day: verdicts per campaign and learnings.
+  1. Replies      Approved drafts are sent (gtm/approvals.py). Reply Handler reads new replies, stops and
+                  blocklists unsubscribes, marks interest in Instantly, and answers (or saves a draft, per
+                  settings). Meetings are looked after: calendar changes, reminders (gtm/meetings.py).
+  2. Guard        Deliverability Guardian checks every live campaign (throttle or pause); with our own
+                  sender, mailbox health and weekly inbox placement tests (gtm/placement.py).
+  3. Analyze      Performance Analyst, at most once a day: verdicts per campaign and learnings, judged on
+                  meetings and cost per meeting. Nova's weekly report on Mondays (gtm/weekly.py).
   4. Plan         Campaign Strategist writes briefs until the client has `max_active_campaigns`.
   5. Advance      Each campaign moves through its steps: campaign target -> review -> emails ->
                   review -> list -> qualify -> research -> launch -> activate.
@@ -39,15 +42,16 @@ from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel, Field, ValidationError
 
 from gtm import activity
-from gtm.agents.analyst import analyze
+from gtm.agents.analyst import analyze, outcomes
 from gtm.agents.critic import judge
 from gtm.agents.replies import handle_replies, write_follow_up
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
 from gtm.knowledge import Knowledge
+from gtm.meetings import campaign_meetings, change_from_reply, thread_from_reply
 from gtm.booking import BookingRules, MeetingBook, Slot, calendar_from_env, find_slots, mentions_times
 from gtm.crm import Pipeline as Deals
-from gtm.followups import FollowUps, referral_lead
+from gtm.followups import FollowUps, out_of_office, referral_lead
 from gtm.leadpool import funnel, lead_pools, seed_from_pool
 from gtm.leads import LeadStore, jsonl_lines, now
 from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
@@ -137,6 +141,8 @@ class AutopilotSettings(BaseModel):
                                   description="Book meetings on the client's calendar (off until enabled).")
     follow_ups: bool = Field(True, description="Check in when a lead said 'not now', after a no-show, and turn "
                                                "referrals into leads.")
+    reply_auto_promote: bool = Field(True, description="Let the Reply Handler send on its own once the client has "
+                                                       "approved enough drafts unchanged (see gtm/approvals.py).")
 
 
 def load_settings(store: ClientStore) -> AutopilotSettings:
@@ -402,8 +408,9 @@ class Autopilot:
         # build campaigns only when told to (see mode()).
         self.plan_go = bool(self.state.pop("plan_go", False))
         if not self.cfg.enabled:
+            from gtm.approvals import has_approved
             from gtm.chat import pending
-            if not (pending(self.store) or self.plan_go or self.live_campaigns()):
+            if not (pending(self.store) or self.plan_go or self.live_campaigns() or has_approved(self.store.dir)):
                 self.report.waiting.append("autopilot is off: the agents act on your commands in the chat")
                 return self.report
         try:
@@ -412,7 +419,8 @@ class Autopilot:
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.chat, self.replies, self.follow_ups, self.meetings, self.guard, self.analyze,
+            for step in (self.chat, self.send_approved, self.replies, self.meeting_updates, self.follow_ups,
+                         self.meetings, self.guard, self.mailbox_health, self.analyze, self.weekly_report,
                          self.plan, self.advance_all, self.plan):
                 try:
                     step()
@@ -460,6 +468,27 @@ class Autopilot:
         from gtm.chat import ChatDesk
         activity.step("strategist", "Reading the team chat")
         ChatDesk(self).run()
+
+    # ------------------------------------------------------------------ steps that live in their own modules
+    def send_approved(self) -> None:
+        """Drafts a person approved in the app go out; the autonomy ladder (gtm/approvals.py)."""
+        from gtm.approvals import send_approved
+        send_approved(self)
+
+    def meeting_updates(self) -> None:
+        """Calendar changes and meeting reminders (gtm/meetings.py)."""
+        from gtm.meetings import care
+        care(self)
+
+    def mailbox_health(self) -> None:
+        """Our own sender: mailbox health and inbox placement tests (gtm/placement.py)."""
+        from gtm.placement import care
+        care(self)
+
+    def weekly_report(self) -> None:
+        """Nova's weekly report for the client (gtm/weekly.py)."""
+        from gtm.weekly import run
+        run(self)
 
     # ------------------------------------------------------------------ 1. replies
     def replies(self) -> None:
@@ -564,6 +593,9 @@ class Autopilot:
         after the booking succeeded; anything doubtful becomes a draft for a person."""
         email = (r["lead_email"] or r["from"]).lower()
         calendar, book, rules = cal["calendar"], cal["book"], cal["rules"]
+        changed = change_from_reply(self, name, cal, r, d, slots)    # move or cancel a booked meeting
+        if changed is not None:
+            return changed
         if calendar is None:
             link = (getattr(brain.meeting, "booking_link", "") or "").strip()
             real_link = link.startswith("http")
@@ -592,7 +624,7 @@ class Autopilot:
                 d.needs_human = True
                 log.warning("Booking %s for %s failed: %s", slot.id, email, exc)
                 return f"booking failed ({exc}): a person books"
-            meeting = book.add(email, slot, info, campaign=name, title=title)
+            meeting = book.add(email, slot, info, campaign=name, title=title, thread=thread_from_reply(r))
             cal["busy"].append((slot.start, slot.end))
             self.deals.move(email, "meeting_booked", f"booked {slot.start.isoformat()}", campaign=name,
                             meeting=meeting)
@@ -617,7 +649,9 @@ class Autopilot:
         row = {"reply_id": r["id"], "at": now(), "from": r["from"], "category": d.category, "summary": d.summary,
                "answer": d.answer, "needs_human": d.needs_human, "follow_up_days": d.follow_up_days,
                "referred_contact": d.referred_contact, "status": "logged", "original": r["text"][:2000],
-               "subject": r["subject"]}
+               "subject": r["subject"], "eaccount": r.get("eaccount", ""), "lead_email": lead,
+               "channel": r.get("channel") or "email", "sensitive": getattr(d, "sensitive", "none"),
+               "meeting_action": getattr(d, "meeting_action", "none")}
         try:
             sender.set_interest(rec["campaign_id"], lead, d.category)
         except Exception as exc:  # noqa: BLE001 - interest marking is a nicety
@@ -641,6 +675,11 @@ class Autopilot:
                                            f"in {name}")
         if d.category == "interested":
             self.report.actions.append(f"{name}: positive reply from {r['from']}")
+        if d.category == "out_of_office":
+            try:
+                out_of_office(self, name, rec, r, d, lead)          # check in the day after they are back
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Out-of-office follow-up for %s failed: %s", lead, exc)
         try:
             self._after_reply(name, r, d, lead, leads_by_email or {})
         except Exception as exc:  # noqa: BLE001 - the pipeline and follow-ups must not lose the reply itself
@@ -845,6 +884,7 @@ class Autopilot:
         if sender is None or (last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(hours=23)):
             return
         rows = []
+        meetings = campaign_meetings(self.store.dir)
         for name, rec in self.live_campaigns():
             stats = sender.campaign_stats(rec["campaign_id"])
             if stats.sent == 0:
@@ -858,7 +898,8 @@ class Autopilot:
                          "variants": {v.variant_id: v.angle for v in seq.variants},
                          "sent": stats.sent, "replies": stats.replies, "bounced": stats.bounced,
                          "unsubscribed": stats.unsubscribed, "complaints": stats.complaints,
-                         "reply_categories": replies, "per_step": steps})
+                         "reply_categories": replies, "per_step": steps,
+                         **outcomes(meetings.get(name), self._ledger()["campaigns"].get(name, 0.0), replies)})
         if not rows:
             return
         self._check_budget()
@@ -1226,6 +1267,12 @@ class Autopilot:
         if rec.get("paused_reason"):               # the Guardian paused it: only a person restarts it
             self._wait(cs, "a person to check this campaign: the Guardian paused it")
             return None
+        if not rec.get("campaign_id"):             # first launch, our own sender: placement test (warns only)
+            from gtm.placement import before_launch
+            try:
+                before_launch(self)
+            except Exception as exc:  # noqa: BLE001 - a test that cannot run never blocks a launch
+                log.warning("Placement test before launch failed: %s", exc)
         r = self.pipe.launch(name, activate=(cfg.auto_activate or told) and rec.get("status") != "active")
         live = r.activated or rec.get("status") == "active"
         cs.stage = "live" if live else "launched_paused"

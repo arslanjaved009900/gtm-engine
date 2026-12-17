@@ -350,6 +350,14 @@ class ReplyDecision(BaseModel):
                                           "lead clearly accepted or asked for; empty otherwise.")
     unanswered_question: str = Field(description="The lead's question, in one line, when neither the business "
                                                  "brain nor the reply's knowledge passages answer it; empty otherwise.")
+    meeting_action: Literal["none", "reschedule", "cancel"] = Field(
+        "none", description="Only when calendar.meeting_booked is set: 'reschedule' when they ask to move the meeting, "
+                            "'cancel' when they call it off; 'none' otherwise.")
+    sensitive: Literal["none", "pricing", "legal", "hostile", "existing_customer", "unsure"] = Field(
+        "none", description="Why a person must answer this one: pricing the brain does not cover, a legal matter, "
+                            "a hostile reply, an existing customer, or you are unsure. 'none' otherwise.")
+    return_date: str = Field("", description="out_of_office only: the date they are back, as YYYY-MM-DD, when the "
+                                             "message gives one; empty otherwise.")
 
 
 class ReplyDecisions(BaseModel):

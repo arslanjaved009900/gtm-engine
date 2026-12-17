@@ -15,8 +15,18 @@ every minute (`gtm send-worker <client>`): one email per inbox per 9-15 minutes,
 campaign's window and days, within the campaign's and each inbox's daily limit.
 
 State lives in `<client>/native/`: one JSON file per campaign (settings, every lead's place in the
-sequence, the Message-IDs sent), `mailboxes.json` (sends in the last 24 hours, last send, IMAP position) and
-`replies.jsonl`.
+sequence, the Message-IDs sent), `mailboxes.json` (sends in the last 24 hours, last send, IMAP position,
+health) and `replies.jsonl`.
+
+Mailbox health (`status` in mailboxes.json, checked every tick):
+  active     sends.
+  resting    sends nothing until `rest_until` (72 hours): its own bounce rate reached the Guardian's
+             halve threshold, or an inbox placement test (gtm/placement.py) found it in spam. Its leads
+             that have not had a first email move to the other active mailboxes.
+  suspended  repeated sign-in failures (SMTP or IMAP): the password or app password needs a person. All
+             its pending leads move to the other active mailboxes. It is tried again once a day.
+New leads go to the active mailbox with the fewest pending leads, so sends stay balanced.
+`mailbox_health()` reports when fewer than 2 mailboxes are healthy or spare capacity is under 10%.
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from gtm.config import Caps
 from gtm.leads import jsonl_lines, now
 from gtm.providers.base import CampaignStats, ProviderError, SenderAccount
 from gtm.sending import EMAIL_GAP_MIN, RANDOM_WAIT_MAX
@@ -59,6 +70,14 @@ BOUNCE_SUBJECT = re.compile(r"undeliver|delivery status notification|returned ma
 AUTO_SUBJECT = re.compile(r"out of (the )?office|automatic reply|auto(matic)?[- ]?reply|autoreply|"
                           r"on vacation|away from (the )?office|abwesenheit", re.I)
 EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+REST_HOURS = 72                  # a mailbox with too many bounces, or in spam, rests this long
+AUTH_FAILURES_TO_SUSPEND = 3     # sign-in failures in a row before a mailbox is suspended
+RETRY_SUSPENDED_HOURS = 24       # a suspended mailbox is tried again once a day (its password may be fixed)
+MIN_HEALTHY = 2                  # fewer healthy mailboxes than this: tell a person
+MIN_SPARE_SHARE = 0.10           # spare daily capacity under 10%: tell a person
+AUTH_ERROR = re.compile(r"authenticat|AUTHENTICATIONFAILED|invalid credentials|username and password|"
+                        r"login failed|\b535\b|\b534\b", re.I)
 
 
 @dataclass
@@ -141,6 +160,31 @@ class ImapTransport:
                 pass
 
 
+SPAM_FOLDERS = ("[Gmail]/Spam", "Junk Email", "Junk", "Spam", "INBOX.Spam", "INBOX.Junk")
+
+
+class SeedImap:
+    """Finds a placement-test email in a seed inbox: 'inbox', 'spam', or None when it has not arrived."""
+
+    def locate(self, seed: Mailbox, token: str) -> str | None:
+        conn = imaplib.IMAP4_SSL(seed.imap_host, seed.imap_port)
+        try:
+            conn.login(seed.login, seed.password)
+            for folder, where in (("INBOX", "inbox"), *((f, "spam") for f in SPAM_FOLDERS)):
+                typ, _ = conn.select(f'"{folder}"', readonly=True)
+                if typ != "OK":
+                    continue                      # this provider names its spam folder differently
+                typ, data = conn.uid("search", None, "SUBJECT", f'"{token}"')
+                if typ == "OK" and (data[0] or b"").split():
+                    return where
+            return None
+        finally:
+            try:
+                conn.logout()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 # --------------------------------------------------------------------------- helpers
 def html_to_text(body: str) -> str:
     """The Operator's <div>-per-line HTML back to plain text (we send text only)."""
@@ -204,6 +248,51 @@ def classify_incoming(msg: email.message.Message) -> str:
     return "reply"
 
 
+MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                          "nov", "dec"])}
+_MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+DATE_PATTERNS = [
+    (re.compile(r"\b(20\d\d)-(\d{1,2})-(\d{1,2})\b"), ("y", "m", "d")),
+    (re.compile(_MONTH + r"\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d\d))?\b", re.I), ("mon", "d", "y")),
+    (re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+" + _MONTH + r"(?:,?\s+(20\d\d))?", re.I),
+     ("d", "mon", "y")),
+    (re.compile(r"\b(\d{1,2})[/.](\d{1,2})(?:[/.](20\d\d|\d\d))?\b"), ("a", "b", "y")),
+]
+
+
+def parse_return_date(text: str, today) -> "datetime.date | None":
+    """The return date in an out-of-office reply: the latest date in the text from today up to six months
+    ahead ("back on January 5", "returning 5/1", "until 2027-01-05"). None when there is none."""
+    from datetime import date as _date
+    found = []
+    for rx, order in DATE_PATTERNS:
+        for m in rx.finditer(text or ""):
+            parts = dict(zip(order, m.groups()))
+            try:
+                if "mon" in parts:
+                    month, day = MONTHS[parts["mon"].lower()[:3]], int(parts["d"])
+                elif "a" in parts:
+                    a, b = int(parts["a"]), int(parts["b"])
+                    month, day = (a, b) if a <= 12 else (b, a)      # US first, then day/month
+                else:
+                    month, day = int(parts["m"]), int(parts["d"])
+                year = int(parts["y"]) if parts.get("y") else today.year
+                year = year + 2000 if year < 100 else year
+                d = _date(year, month, day)
+                if not parts.get("y") and d < today:
+                    d = _date(year + 1, month, day)
+            except (ValueError, KeyError):
+                continue
+            if today <= d <= today + timedelta(days=183):
+                found.append(d)
+    return max(found) if found else None
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """A sign-in failure (wrong password, app password revoked), as opposed to a server that is down."""
+    return isinstance(exc, smtplib.SMTPAuthenticationError) or bool(AUTH_ERROR.search(str(exc)))
+
+
 def body_text(msg: email.message.Message) -> str:
     if msg.is_multipart():
         for part in msg.walk():
@@ -241,8 +330,10 @@ class NativeSender:
 
     def __init__(self, state_dir: Path, mailboxes: list[Mailbox], *, smtp=None, imap=None,
                  clock: Callable[[], datetime] = lambda: datetime.now(UTC), rng: random.Random | None = None,
-                 unsubscribe_url: str = ""):
+                 unsubscribe_url: str = "", caps: Caps | None = None, seed_imap=None):
         self.dir = state_dir
+        self.caps = caps or Caps()
+        self.seed_imap = seed_imap            # placement tests: reads the seed inboxes (gtm/placement.py)
         (self.dir / "campaigns").mkdir(parents=True, exist_ok=True)
         self.boxes = {b.email: b for b in mailboxes}
         self.smtp, self.imap = smtp or SmtpTransport(), imap or ImapTransport()
@@ -303,8 +394,11 @@ class NativeSender:
 
     # ----- Instantly-compatible surface ----------------------------------------
     def list_accounts(self) -> list[SenderAccount]:
-        return [SenderAccount(email=b.email, active=b.active, warmup_score=b.warmup_score,
-                              daily_limit=b.daily_limit, raw={"provider": "native"}) for b in self.boxes.values()]
+        state = self._boxstate()
+        return [SenderAccount(email=b.email, active=b.active and state.get(b.email, {}).get("status") != "suspended",
+                              warmup_score=b.warmup_score, daily_limit=b.daily_limit,
+                              raw={"provider": "native", "status": state.get(b.email, {}).get("status", "active")})
+                for b in self.boxes.values()]
 
     def verify(self, address: str):
         raise ProviderError("The native sender does not verify emails; keep a verifier key (Instantly or Treg).")
@@ -324,6 +418,9 @@ class NativeSender:
             senders = [e.lower() for e in c["payload"].get("email_list") or [] if e.lower() in self.boxes]
             if not senders:
                 raise ProviderError("None of the campaign's inboxes are in this client's mailboxes list.")
+            state = self._boxstate()
+            healthy = [e for e in senders if self._healthy(state, e)] or senders   # all resting: they wait
+            load = self._pending_load()
             added = skipped = 0
             for lead in leads:
                 addr = (lead.get("email") or "").lower()
@@ -332,8 +429,10 @@ class NativeSender:
                     skipped += 1
                     continue
                 n_variants = len(c["payload"]["sequences"][0]["steps"][0]["variants"])
+                box = min(healthy, key=lambda e: (load.get(e, 0), healthy.index(e)))   # balanced
+                load[box] = load.get(box, 0) + 1
                 c["leads"][addr] = {"lead": lead, "step": 0, "next_at": self.clock().isoformat(),
-                                    "mailbox": senders[(len(c["leads"])) % len(senders)],
+                                    "mailbox": box,
                                     "variant": _variant_for(addr, n_variants), "message_ids": [],
                                     "status": "active", "subject": ""}
                 everywhere.add(addr)
@@ -429,6 +528,150 @@ class NativeSender:
                 if changed:
                     self._store(c)
 
+    def pause_lead(self, campaign_id: str, lead_email: str, until: datetime) -> bool:
+        """Hold a lead's next sequence email until `until` (an out-of-office lead who is away)."""
+        with self._locked():
+            c = self._load(campaign_id)
+            entry = c["leads"].get(lead_email.lower())
+            if entry is None or entry["status"] != "active":
+                return False
+            if datetime.fromisoformat(entry["next_at"]) < until:
+                entry["next_at"] = until.isoformat()
+                entry["paused_until"] = until.isoformat()
+                self._store(c)
+            return True
+
+    # ----- mailbox health ---------------------------------------------------------
+    @staticmethod
+    def _healthy(state: dict, address: str) -> bool:
+        return state.get(address, {}).get("status", "active") == "active"
+
+    def _pending_load(self) -> dict[str, int]:
+        """Leads still in a sequence, per mailbox, across every campaign."""
+        load: dict[str, int] = {}
+        for c in self._all():
+            for entry in c["leads"].values():
+                if entry["status"] == "active":
+                    load[entry["mailbox"]] = load.get(entry["mailbox"], 0) + 1
+        return load
+
+    def _counts(self, campaigns: list[dict]) -> dict[str, list[int]]:
+        """Emails sent and bounces, per mailbox, over all time: [sent, bounced]."""
+        out: dict[str, list[int]] = {}
+        for c in campaigns:
+            for entry in c["leads"].values():
+                row = out.setdefault(entry["mailbox"], [0, 0])
+                row[0] += len(entry["message_ids"])
+                row[1] += entry["status"] == "bounced"
+        return out
+
+    def _set_status(self, state: dict, address: str, status: str, reason: str, *, hours: float = 0,
+                    counts: dict | None = None) -> None:
+        s = state.setdefault(address, {})
+        s.update(status=status, reason=reason, status_at=self.clock().isoformat(),
+                 rest_until=(self.clock() + timedelta(hours=hours)).isoformat() if hours else "")
+        if counts is not None:
+            s["health_baseline"] = list(counts.get(address, [0, 0]))   # judge only what is sent after this
+        log.warning("Mailbox %s is now %s: %s", address, status, reason)
+
+    def rest(self, address: str, reason: str, hours: float = REST_HOURS) -> None:
+        """Stop sending from a mailbox for a while (a person or a placement test asks)."""
+        address = address.lower()
+        with self._locked():
+            state = self._boxstate()
+            if state.get(address, {}).get("status") == "suspended":
+                return
+            self._set_status(state, address, "resting", reason, hours=hours, counts=self._counts(self._all()))
+            self._save_boxstate(state)
+            self._rebalance(state)
+
+    def _health(self, out: dict) -> None:
+        """Wake rested mailboxes, rest those bouncing too much, and move leads off unhealthy ones."""
+        t = self.clock()
+        state = self._boxstate()
+        campaigns = self._all()
+        counts = self._counts(campaigns)
+        for address in self.boxes:
+            s = state.setdefault(address, {})
+            status = s.get("status", "active")
+            if status == "resting" and s.get("rest_until") and datetime.fromisoformat(s["rest_until"]) <= t:
+                self._set_status(state, address, "active", "", counts=counts)
+                status = "active"
+            if status == "suspended" and s.get("status_at") and \
+                    datetime.fromisoformat(s["status_at"]) + timedelta(hours=RETRY_SUSPENDED_HOURS) <= t:
+                # Try again once a day: a fixed password sends again; one more failure suspends it again.
+                self._set_status(state, address, "active", "trying again after a sign-in suspension", counts=counts)
+                s["auth_failures"] = AUTH_FAILURES_TO_SUSPEND - 1
+                status = "active"
+            if status != "active":
+                continue
+            sent, bounced = counts.get(address, [0, 0])
+            base_sent, base_bounced = (s.get("health_baseline") or [0, 0])[:2]
+            sent, bounced = sent - base_sent, bounced - base_bounced
+            if sent >= self.caps.min_sends_for_rates and bounced / sent >= self.caps.bounce_throttle:
+                self._set_status(state, address, "resting", f"bounce rate {bounced / sent:.1%} from this mailbox",
+                                 hours=REST_HOURS, counts=counts)
+                out["rested"] = out.get("rested", 0) + 1
+        self._save_boxstate(state)
+        self._rebalance(state)
+
+    def _auth_failed(self, state: dict, box: Mailbox, exc: BaseException) -> None:
+        s = state.setdefault(box.email, {})
+        s["auth_failures"] = int(s.get("auth_failures", 0)) + 1
+        if s["auth_failures"] >= AUTH_FAILURES_TO_SUSPEND and s.get("status") != "suspended":
+            self._set_status(state, box.email, "suspended",
+                             f"sign-in failed {s['auth_failures']} times: check the mailbox password")
+
+    def _rebalance(self, state: dict) -> int:
+        """Move leads off mailboxes that cannot send: all pending leads of a suspended one, and the leads of a
+        resting one that have not had their first email (follow-ups wait to stay in the same thread)."""
+        moved = 0
+        load = self._pending_load()
+        for c in self._all():
+            senders = [e.lower() for e in c["payload"].get("email_list") or [] if e.lower() in self.boxes]
+            healthy = [e for e in senders if self._healthy(state, e) and self.boxes[e].active]
+            if not healthy:
+                continue
+            changed = False
+            for entry in c["leads"].values():
+                status = state.get(entry["mailbox"], {}).get("status", "active")
+                if entry["status"] != "active" or status == "active" or entry["mailbox"] in healthy:
+                    continue
+                if status == "resting" and entry["step"] > 0:
+                    continue
+                target = min(healthy, key=lambda e: (load.get(e, 0), healthy.index(e)))
+                load[entry["mailbox"]] = load.get(entry["mailbox"], 1) - 1
+                load[target] = load.get(target, 0) + 1
+                entry.setdefault("moved_from", []).append(entry["mailbox"])
+                entry["mailbox"] = target
+                moved += 1
+                changed = True
+            if changed:
+                self._store(c)
+        return moved
+
+    def mailbox_health(self) -> dict:
+        """Each mailbox's status and the warnings a person should see."""
+        state = self._boxstate()
+        boxes = {b.email: {"status": state.get(b.email, {}).get("status", "active") if b.active else "off",
+                           "reason": state.get(b.email, {}).get("reason", ""),
+                           "rest_until": state.get(b.email, {}).get("rest_until", "")} for b in self.boxes.values()}
+        healthy = [e for e, v in boxes.items() if v["status"] == "active"]
+        capacity = sum(self.boxes[e].daily_limit for e in healthy)
+        need = sum(int(c.get("daily_limit") or 0) for c in self._all() if c["status"] == "active")
+        warnings = []
+        if len(healthy) < MIN_HEALTHY:
+            warnings.append(f"only {len(healthy)} healthy sending mailbox{'es' if len(healthy) != 1 else ''} left "
+                            f"of {len(boxes)}: add or fix mailboxes")
+        elif need and (capacity - need) / capacity < MIN_SPARE_SHARE:
+            warnings.append(f"less than 10% spare sending capacity ({capacity} emails a day across healthy "
+                            f"mailboxes for {need} planned): add a mailbox or two")
+        for e, v in boxes.items():
+            if v["status"] == "suspended":
+                warnings.append(f"{e} is suspended ({v['reason']})")
+        return {"healthy": len(healthy), "total": len(boxes), "capacity": capacity, "need": need,
+                "boxes": boxes, "warnings": warnings}
+
     # ----- the message ----------------------------------------------------------
     def _message(self, box: Mailbox, to: str, subject: str, text: str, *, in_reply_to: str = "",
                  references: list[str] | None = None) -> EmailMessage:
@@ -462,6 +705,7 @@ class NativeSender:
         out = {"read": 0, "replies": 0, "bounces": 0, "sent": 0, "errors": 0}
         with self._locked():
             self._read(out)
+            self._health(out)
             self._send(out)
         return out
 
@@ -479,6 +723,8 @@ class NativeSender:
             except Exception as exc:  # noqa: BLE001 - one inbox failing must not stop the others
                 log.warning("IMAP read failed for %s: %s", box.email, exc)
                 out["errors"] += 1
+                if is_auth_error(exc):
+                    self._auth_failed(state, box, exc)
                 continue
             s["imap_uid"] = last
             for _uid, raw in messages:
@@ -513,6 +759,10 @@ class NativeSender:
                        "subject": msg.get("Subject", ""), "text": strip_quoted(text)[:4000],
                        "sent_at": msg.get("Date", ""), "message_id": msg.get("Message-ID", ""),
                        "references": refs, "auto_reply": kind == "auto"}
+                if kind == "auto":
+                    back = parse_return_date(f"{msg.get('Subject', '')}\n{text}", self.clock().date())
+                    if back:
+                        row["return_date"] = back.isoformat()
                 with (self.dir / "replies.jsonl").open("a") as f:
                     f.write(json.dumps(row) + "\n")
                 out["replies"] += 1
@@ -548,7 +798,7 @@ class NativeSender:
                 if limit and sent_today >= limit:
                     break
                 box = self.boxes.get(entry["mailbox"])
-                if box is None or not box.active:
+                if box is None or not box.active or not self._healthy(state, box.email):
                     continue
                 s = state.setdefault(box.email, {})
                 s.setdefault("sends", [])
@@ -577,7 +827,10 @@ class NativeSender:
                     log.warning("SMTP send from %s to %s failed: %s", box.email, addr, exc)
                     out["errors"] += 1
                     s["next_ok_at"] = (t + timedelta(minutes=EMAIL_GAP_MIN)).isoformat()
+                    if is_auth_error(exc):
+                        self._auth_failed(state, box, exc)
                     continue
+                s["auth_failures"] = 0
                 if not entry["subject"]:
                     entry["subject"] = subject
                 entry["message_ids"].append(msg["Message-ID"])
@@ -596,3 +849,5 @@ class NativeSender:
             if changed:
                 self._store(c)
         self._save_boxstate(state)
+        if any(v.get("status") == "suspended" for v in state.values()):
+            self._rebalance(state)

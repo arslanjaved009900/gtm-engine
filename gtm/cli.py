@@ -474,7 +474,9 @@ def cmd_meeting(args, settings: Settings) -> None:
     m = next((m for m in reversed(book.meetings) if m["email"] == args.email.lower()), None)
     if m is None:
         raise SystemExit(f"No meeting booked with {args.email}.")
-    m.update(status=args.outcome, outcome_by=args.by, outcome_at=datetime.now(timezone.utc).isoformat())
+    m.update(status=args.outcome, outcome_by=args.by, outcome_at=datetime.now(timezone.utc).isoformat(),
+             **({"cancelled_by": "person", "cancelled_at": datetime.now(timezone.utc).isoformat()}
+                if args.outcome == "cancelled" else {}))
     book.save()
     if args.outcome == "held":
         deals.move(args.email, "meeting_held", f"held, recorded by {args.by}")
@@ -503,6 +505,41 @@ def cmd_send_worker(args, settings: Settings) -> None:
             print(counts)
             return
         _time.sleep(args.interval)
+
+
+def cmd_placement_test(args, settings: Settings) -> None:
+    """Inbox placement test for our own sender: send a test from each mailbox to the seed inboxes, then
+    (a few minutes later, or with --wait) check where each one landed. Mailboxes in spam rest 72 hours."""
+    import time as _time
+
+    from gtm import placement
+    from gtm.providers.factory import native_sender
+    sender = native_sender(args.client, settings)
+    if sender is None:
+        raise SystemExit(f"Set MAILBOXES_{args.client.upper().replace('-', '_')} (a JSON list of mailboxes).")
+    seeds = placement.load_seeds(args.client)
+    if not seeds:
+        raise SystemExit("Set SEED_MAILBOXES (a JSON list of seed inboxes, the same shape as MAILBOXES).")
+    did, details = placement.step(sender, seeds, force_send=args.send)
+    if did == "sent" and args.wait:
+        print(f"Sent tests from {len(details['tests'])} mailboxes; checking in {args.wait} minutes.")
+        _time.sleep(args.wait * 60)
+        did, details = "checked", placement.check_tests(sender, seeds)
+    if did == "sent":
+        print(f"Sent tests from {len(details['tests'])} mailboxes to {len(seeds)} seeds. Run this again in "
+              f"{placement.CHECK_AFTER_MINUTES} minutes to see where they landed.")
+    elif did == "waiting":
+        print(f"Tests were sent less than {placement.CHECK_AFTER_MINUTES} minutes ago; run this again shortly.")
+    elif did == "checked":
+        for mailbox, result in sorted(details.items()):
+            print(f"  {mailbox:40} {result}")
+        left = placement.pending(sender).get("tests") or {}
+        if left:
+            print(f"{len(left)} tests have not arrived yet; run this again later.")
+    else:
+        print("A test ran in the last 7 days; use --send to run one now.")
+        for mailbox, r in sorted(placement.results(sender).items()):
+            print(f"  {mailbox:40} {r.get('result', '')} ({r.get('tested_at', '')})")
 
 
 def cmd_plan(args, settings: Settings) -> None:
@@ -640,6 +677,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("send-worker", help="Native sender: send due emails and read replies, in a loop.")
     s.add_argument("client"); s.add_argument("--once", action="store_true")
     s.add_argument("--interval", type=int, default=60); s.set_defaults(func=cmd_send_worker)
+    s = sub.add_parser("placement-test", help="Native sender: inbox placement test against the seed inboxes.")
+    s.add_argument("client"); s.add_argument("--send", action="store_true", help="Start a new test now.")
+    s.add_argument("--wait", type=int, default=0, help="Minutes to wait after sending, then check.")
+    s.set_defaults(func=cmd_placement_test)
     s = sub.add_parser("pipeline", help="Deals by stage and the next actions due.")
     s.add_argument("client"); s.set_defaults(func=cmd_pipeline)
     s = sub.add_parser("report", help="Results for the last N days: meetings, replies, pipeline.")

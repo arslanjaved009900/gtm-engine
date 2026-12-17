@@ -54,7 +54,7 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
             cat = row.get("category", "")
             if row.get("status") == "draft":
                 c["drafts_waiting"] += 1
-            if when is None or when < since or cat.startswith("follow_up"):
+            if when is None or when < since or cat.startswith("follow_up") or cat == "reminder":
                 continue
             if cat in NOT_A_PERSON:
                 continue

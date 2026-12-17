@@ -47,18 +47,32 @@ def fetch() -> dict[str, str]:
     data = call("secrets")
     values = {row["name"]: row["value"] for row in data.get("keys") or []}
     values.update({row["key"]: row["value"] for row in data.get("settings") or []})
-    return {k: v for k, v in values.items() if NAME.match(k) and v and "\n" not in v}
+    return {k: v for k, v in ((k, _one_line(k, v)) for k, v in values.items())
+            if NAME.match(k) and v and "\n" not in v}
+
+
+def _one_line(name: str, value: str) -> str:
+    """Mailbox lists (MAILBOXES_<CLIENT>, SEED_MAILBOXES) may be saved pretty-printed; a job's environment
+    takes one line per value, so they are compacted. Other values are left as they are."""
+    import json
+    if "MAILBOXES" in name and isinstance(value, str) and "\n" in value:
+        try:
+            return json.dumps(json.loads(value), separators=(",", ":"))
+        except ValueError:
+            return value
+    return value
 
 
 def masks(values: dict[str, str]) -> list[str]:
-    """Every value to hide in the job log: whole secret values, and each password inside MAILBOXES."""
+    """Every value to hide in the job log: whole secret values, and each password inside a mailboxes list
+    (MAILBOXES, MAILBOXES_<CLIENT>, SEED_MAILBOXES)."""
     import json
     out = []
     for name, value in values.items():
         if not SECRET_NAME.search(name):
             continue
         out.append(value)
-        if name.startswith("MAILBOXES"):
+        if "MAILBOXES" in name:
             try:
                 out += [str(b["password"]) for b in json.loads(value) if isinstance(b, dict) and b.get("password")]
             except (ValueError, TypeError):
