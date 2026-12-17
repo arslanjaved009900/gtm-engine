@@ -175,6 +175,8 @@ When a lead is interested, the Reply Handler offers three free times from the cl
    ```
 
    It prints the three keys to save on the admin keys page (app.layveo.com/admin/keys). Nothing is written to disk.
+
+   The admin keys page only has fields for the `*_API_KEY` keys. Until it has more, add the other keys in Supabase (Layveo project → **Integrations → Vault → Add new secret**), named `gtm_engine_` + the key name, e.g. `gtm_engine_GOOGLE_CALENDAR_REFRESH_TOKEN_NORTHWIND`. The engine receives Vault secrets with these names (each optionally with a `_<CLIENT>` suffix): `GOOGLE_CALENDAR_CLIENT_ID`, `_CLIENT_SECRET`, `_REFRESH_TOKEN`, the `MS_CALENDAR_*` keys, `GTM_BOOKING`, `GTM_SENDER`, `MAILBOXES`, `GTM_UNSUBSCRIBE_SECRET`, `GTM_UNSUBSCRIBE_URL` (database function `gtmengine_service_secrets`).
 3. Turn booking on for that client only, with a key on the same page (or a `booking` block in `autopilot.json`, which wins when present):
 
    ```
