@@ -133,6 +133,7 @@ SENDER_VARS = {"sender_first_name", "sender_company"}
 
 
 def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -> dict:
+    from gtm.signals import signal_line
     return {
         "email": lead.email,
         "first_name": lead.first_name,
@@ -140,6 +141,7 @@ def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -
         "company_name": lead.company_name,
         "website": lead.company_domain,
         "custom_variables": {**lead.variables, "title": lead.title, "sender_first_name": sender_first_name,
+                             "signal_line": signal_line(lead),
                              **({"sender_company": sender_company} if sender_company else {})},
     }
 
@@ -147,7 +149,7 @@ def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -
 def required_variables(seq: Sequence) -> set[str]:
     used = {m for v in seq.variants if not v.retired
             for s in v.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")}
-    return used - set(BUILTIN_VARS) - {"title"} - SENDER_VARS
+    return used - set(BUILTIN_VARS) - {"title", "signal_line"} - SENDER_VARS      # signal_line may be empty
 
 
 def ready_leads(leads: list[Lead], seq: Sequence) -> tuple[list[Lead], list[str]]:

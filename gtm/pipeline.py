@@ -28,6 +28,7 @@ from gtm.guardian import Decision, GuardianState, monitor, preflight
 from gtm.gates import gate
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
+from gtm.signals import uses_signals
 from gtm.sequence import copy_keys, email_steps_used, load as load_tree, uses_linkedin
 from gtm.operator import (VAR_RE, LaunchError, LaunchRecord, build_campaign, build_sequences, campaign_daily_limit,
                           lead_payload, ready_leads, sender_first_name, sending_settings)
@@ -138,7 +139,8 @@ class Pipeline:
         rounds = 0
         for rounds in range(1, self.settings.max_revision_rounds + 2):
             seq = write_sequence(self.llm, self.settings, brain, cicp, brief, previous=seq, critique=critique,
-                                 steps=email_steps_used(load_tree(self.store.dir / "campaigns" / campaign)))
+                                 steps=email_steps_used(load_tree(self.store.dir / "campaigns" / campaign)),
+                                 signals=uses_signals(self.store.dir / "campaigns" / campaign))
             critique = critique_sequence(self.llm, self.settings, seq, brain, cicp, brief)
             verdict = judge(critique, self.settings)
             log.info("Copy round %d: %s", rounds, "pass" if verdict.passed else "; ".join(verdict.reasons))
@@ -239,7 +241,7 @@ class Pipeline:
         copy, issues = None, None
         for _ in range(self.settings.max_revision_rounds + 1):
             copy = write_linkedin(self.llm, self.settings, brain, cicp, brief, seq, previous=copy, issues=issues,
-                                  keys=keys)
+                                  keys=keys, signals=uses_signals(self.store.dir / "campaigns" / campaign))
             issues = check_linkedin(copy, brain=brain, seq=seq)
             if not any(i.severity == "block" for i in issues):
                 break
@@ -308,9 +310,22 @@ class Pipeline:
     def build_list(self, campaign: str, limit: int, scout: bool = False, search: bool = True) -> ListReport:
         """List Builder: search, suppress, dedupe, enrich (waterfall), verify. With `scout`, only search
         and score a sample (the segment check): no email is looked up, so it costs little."""
+        activity.step("list_builder", "Checking the segment" if scout else "Building the lead list", campaign)
+        builder, icp, brief = self._list_builder(campaign, scout)
+        return builder.run(icp.search_filters, brief, limit, enrich=not scout, search=search)
+
+    def enrich_new(self, campaign: str, leads: list[Lead]) -> ListReport:
+        """Email lookup (the enrichers' waterfall, under the brief's credit cap) and verification for leads
+        found outside the search, such as the Signal Scout's. Changes the leads in place; saves nothing."""
+        builder, _, brief = self._list_builder(campaign, scout=False)
+        report = ListReport()
+        builder.enrich(leads, brief.max_enrichment_credits, report)
+        builder.verify(leads, brief.allow_catch_all, report)
+        return report
+
+    def _list_builder(self, campaign: str, scout: bool) -> tuple[ListBuilder, CampaignICP, CampaignBrief]:
         from gtm.agentspec import never_contact
         from gtm.sequence import needs_email_copy
-        activity.step("list_builder", "Checking the segment" if scout else "Building the lead list", campaign)
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
         brief = self._brief(campaign)
@@ -337,7 +352,7 @@ class Pipeline:
             if scout or getattr(p, "companies", None) is not None else None,
             unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign),
             blocked=set(never_contact(self.store.dir / "campaigns" / campaign)))
-        return builder.run(icp.search_filters, brief, limit, enrich=not scout, search=search)
+        return builder, icp, brief
 
     def _gate(self, leads: list[Lead], icp: CampaignICP, report: "QualifyReport | None") -> list[Lead]:
         """Leave out, before any paid step, the leads the data already rules out (size, trigger)."""

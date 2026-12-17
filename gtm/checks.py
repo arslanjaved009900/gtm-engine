@@ -7,6 +7,10 @@ import re
 from gtm.schemas import BusinessBrain, CampaignBrief, CritiqueIssue, EmailStep, LinkedInCopy, Sequence
 
 STANDARD_VARIABLES = {"first_name", "last_name", "company_name", "title", "sender_first_name"}
+# Filled in code for every lead from the LinkedIn signal that found it (gtm/signals.py): one plain, true
+# sentence, or nothing for a lead without one. The copy may open with it on its own line.
+SIGNAL_VAR = "signal_line"
+SIGNAL_EXAMPLE = "Saw your comment on a post about month-end close."
 VAR_RE = re.compile(r"{{\s*([a-zA-Z0-9_]+)\s*}}")
 URL_RE = re.compile(r"(https?://|www\.)\S+|\b[\w-]+\.(com|io|ai|co|net|org)\b/?\S*", re.I)
 
@@ -114,7 +118,7 @@ def check_email(step: EmailStep, *, brain: BusinessBrain, brief: CampaignBrief,
 
 def check_sequence(seq: Sequence, *, brain: BusinessBrain, brief: CampaignBrief
                    ) -> dict[tuple[str, int], list[CritiqueIssue]]:
-    allowed = STANDARD_VARIABLES | {v.name for v in seq.personalization_variables}
+    allowed = STANDARD_VARIABLES | {SIGNAL_VAR} | {v.name for v in seq.personalization_variables}
     results: dict[tuple[str, int], list[CritiqueIssue]] = {}
     for variant in seq.variants:
         for step in variant.steps:
@@ -141,8 +145,8 @@ def check_linkedin(copy: LinkedInCopy, *, brain: BusinessBrain, seq: Sequence | 
     and the same proof and claim rules as the emails."""
     issues: list[CritiqueIssue] = []
     pvars = seq.personalization_variables if seq else []
-    allowed = STANDARD_VARIABLES | {"sender_company"} | {v.name for v in pvars}
-    examples = {v.name: v.example for v in pvars}
+    allowed = STANDARD_VARIABLES | {"sender_company", SIGNAL_VAR} | {v.name for v in pvars}
+    examples = {SIGNAL_VAR: SIGNAL_EXAMPLE, **{v.name: v.example for v in pvars}}
     fields = (("invite_note", copy.invite_note, LINKEDIN_NOTE_MAX), ("message_1", copy.message_1, LINKEDIN_MESSAGE_MAX),
               ("message_2", copy.message_2, LINKEDIN_FOLLOWUP_MAX),
               *((f"message_{i}", text, LINKEDIN_FOLLOWUP_MAX)

@@ -562,3 +562,18 @@ def test_copy_edited_by_a_person_is_never_auto_approved():
     assert edited_by_person({"edited_by": "someone@example.com", "approved": False})
     assert not edited_by_person({"edited_by": "autopilot"})
     assert not edited_by_person({})
+
+
+def test_a_linkedin_only_signal_lead_without_an_email_runs_its_steps(client, settings):
+    folder = tree_campaign(client, sq.template("linkedin_only", 1), n=1, status="qualified", emails=False)
+    store = LeadStore(folder)
+    leads = store.load()
+    leads[0].email, leads[0].verification = "", ""
+    leads[0].signal = {"group": "keywords", "action": "commented", "topic": "month-end close"}
+    store.save(leads)
+    copy = json.loads((folder / "linkedin_copy.json").read_text())
+    (folder / "linkedin_copy.json").write_text(json.dumps({**copy, "invite_note": "{{signal_line}} Hi {{first_name}}."}))
+    fake, clock = TreeUnipile(1), [MON_10_NY]
+    run(client, settings, fake, clock)
+    assert "li:pat-1" in seqstate(client)
+    assert fake.invites[0][2] == "Saw your comment on a post about month-end close. Hi Pat."

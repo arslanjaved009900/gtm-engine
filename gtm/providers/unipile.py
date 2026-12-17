@@ -1,5 +1,7 @@
 """Unipile API v2 client (LinkedIn): accounts, profiles, relation requests, relations, chats, messages,
-profile visits, follows and post reactions.
+profile visits, follows and post reactions; and, for the Signal Scout (gtm/signals.py), the read-only
+searches: posts, a post's reactions and comments, a user's or company page's posts, companies, people,
+jobs, search parameters and Sales Navigator people.
 
 One Unipile application serves every client. Base URL https://api.unipile.com/v2, header X-API-KEY
 (UNIPILE_API_KEY, read like every other key: a per-client value wins over the shared one). The key is
@@ -127,6 +129,13 @@ def _data(payload: Any) -> list[dict]:
     if isinstance(payload, list):
         return payload
     return list((payload or {}).get("data") or [])
+
+
+def page(payload: Any) -> tuple[list[dict], str]:
+    """(items, next_cursor) of one list page; a missing cursor means the last page."""
+    items = [x for x in _data(payload) if isinstance(x, dict)]
+    cursor = payload.get("next_cursor") if isinstance(payload, dict) else None
+    return items, str(cursor or "")
 
 
 class Unipile:
@@ -277,3 +286,104 @@ class Unipile:
         """A chat's messages, newest first: id, text, timestamp, is_sender (True = our account)."""
         return _data(self._request("GET", f"/{self._id(account_id)}/chats/{self._id(chat_id)}/messages",
                                    params={"limit": limit}))
+
+    # ----- signal searches (read only; each is one call against the account's daily search budget) -------
+    def search_posts(self, account_id: str, keywords: str = "", *, sort_by: str = "DATE",
+                     date_posted: str = "PAST_WEEK", posted_by_company: list[str] | None = None,
+                     posted_by_member: list[str] | None = None, limit: int = 5, cursor: str = "") -> dict:
+        """POST /linkedin/search/posts: posts matching `keywords`, newest first, from the past week."""
+        body: dict = {"sort_by": sort_by}
+        if keywords:
+            body["keywords"] = keywords
+        if date_posted:
+            body["date_posted"] = date_posted
+        by = {k: v for k, v in (("company", posted_by_company), ("member", posted_by_member)) if v}
+        if by:
+            body["posted_by"] = by
+        params: dict = {"limit": max(1, min(int(limit), 49))}
+        if cursor:
+            params["cursor"] = cursor
+        return self._request("POST", f"/{self._id(account_id)}/linkedin/search/posts", params=params, json_body=body)
+
+    def post_reactions(self, account_id: str, post_id: str, limit: int = 50, cursor: str = "") -> dict:
+        """GET /posts/{post_id}/reactions: who reacted (sender), one page."""
+        params: dict = {"limit": limit, **({"cursor": cursor} if cursor else {})}
+        return self._request("GET", f"/{self._id(account_id)}/posts/{self._id(post_id)}/reactions", params=params)
+
+    def post_comments(self, account_id: str, post_id: str, limit: int = 50, cursor: str = "") -> dict:
+        """GET /posts/{post_id}/comments: who commented (author), most recent first, one page."""
+        params: dict = {"limit": limit, "sort_by": "MOST_RECENT", **({"cursor": cursor} if cursor else {})}
+        return self._request("GET", f"/{self._id(account_id)}/posts/{self._id(post_id)}/comments", params=params)
+
+    def user_posts(self, account_id: str, user_id: str, limit: int = 5, cursor: str = "") -> dict:
+        """GET /users/{user_id}/posts: a member's posts, or a company page's when user_id is its numeric id."""
+        params: dict = {"limit": limit, **({"cursor": cursor} if cursor else {})}
+        return self._request("GET", f"/{self._id(account_id)}/users/{self._id(user_id)}/posts", params=params)
+
+    def user_profile(self, account_id: str, user_id: str, sections: tuple[str, ...] = ("linkedin_experience_preview",)
+                     ) -> dict:
+        """GET /users/{user_id} with the first few experience entries (current title, company, its size)."""
+        params = {"with_sections": list(sections)} if sections else None
+        return self._request("GET", f"/{self._id(account_id)}/users/{self._id(user_id)}", params=params)
+
+    def search_companies(self, account_id: str, keywords: str, cursor: str = "") -> dict:
+        """POST /linkedin/search/companies (classic)."""
+        return self._request("POST", f"/{self._id(account_id)}/linkedin/search/companies",
+                             params={"cursor": cursor} if cursor else None, json_body={"keywords": keywords})
+
+    def search_people(self, account_id: str, *, keywords: str = "", title: str = "",
+                      current_company: list[str] | None = None, location: list[str] | None = None,
+                      cursor: str = "") -> dict:
+        """POST /linkedin/search/people (classic). `title` goes to advanced_keywords.title; companies and
+        locations are search parameter ids."""
+        body: dict = {}
+        if keywords:
+            body["keywords"] = keywords
+        if title:
+            body["advanced_keywords"] = {"title": title}
+        if current_company:
+            body["current_company"] = list(current_company)
+        if location:
+            body["location"] = list(location)
+        return self._request("POST", f"/{self._id(account_id)}/linkedin/search/people",
+                             params={"cursor": cursor} if cursor else None, json_body=body)
+
+    def search_jobs(self, account_id: str, keywords: str, *, location: list[str] | None = None,
+                    sort_by: str = "DATE", date_posted: str = "PAST_WEEK", limit: int = 25, offset: int = 0) -> dict:
+        """POST /linkedin/search/jobs: open job postings, newest first."""
+        body: dict = {"keywords": keywords, "sort_by": sort_by}
+        if date_posted:
+            body["date_posted"] = date_posted
+        if location:
+            body["location"] = list(location)
+        params: dict = {"limit": max(1, min(int(limit), 100)), **({"offset": offset} if offset else {})}
+        return self._request("POST", f"/{self._id(account_id)}/linkedin/search/jobs", params=params, json_body=body)
+
+    def search_parameters(self, account_id: str, kind: str, keywords: str, limit: int = 3) -> list[dict]:
+        """GET /linkedin/search/parameters: ids for LOCATION, COMPANY, INDUSTRY ... filters ({id, name})."""
+        return _data(self._request("GET", f"/{self._id(account_id)}/linkedin/search/parameters",
+                                   params={"type": kind, "keywords": keywords, "limit": limit}))
+
+    def sales_search_people(self, account_id: str, *, changed_jobs: bool = True, titles: list[str] | None = None,
+                            keywords: str = "", limit: int = 25, offset: int = 0) -> dict:
+        """POST /linkedin/sales-navigator/search/people. `changed_jobs` is Sales Navigator's "Recent updates /
+        Changed jobs" filter; job titles may be given in plain text."""
+        body: dict = {}
+        if changed_jobs:
+            body["changed_jobs"] = True
+        if titles:
+            body["current_job_title"] = {"include": list(titles)}
+        if keywords:
+            body["keywords"] = keywords
+        params: dict = {"limit": max(1, min(int(limit), 100)), **({"offset": offset} if offset else {})}
+        return self._request("POST", f"/{self._id(account_id)}/linkedin/sales-navigator/search/people",
+                             params=params, json_body=body)
+
+    @staticmethod
+    def products(account: dict) -> set[str]:
+        """The LinkedIn products the account runs (from metadata.products_connection_status, e.g. a Sales
+        Navigator key), lower-case. Empty when Unipile does not say."""
+        status = ((account or {}).get("metadata") or {}).get("products_connection_status") or {}
+        if not isinstance(status, dict):
+            return set()
+        return {str(k).lower() for k, v in status.items() if str(v).lower() == "running"}

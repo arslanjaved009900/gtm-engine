@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 from gtm.agents.base import block, skill
+from gtm.checks import SIGNAL_EXAMPLE
 from gtm.config import Settings
 from gtm.llm import LLM
 from gtm.schemas import (BusinessBrain, CampaignBrief, CampaignICP, Challenger, Critique, CritiqueIssue,
                          LinkedInCopy, Sequence, Variant)
 
+SIGNAL_RULE = (
+    "This campaign's leads are found through LinkedIn signals (a comment or reaction on a post about a topic, "
+    "a post by a competitor or an expert, their company hiring, a new job). Open {where} with the placeholder "
+    "{{{{signal_line}}}} alone on the first line, before anything else. The engine fills it for each lead with one "
+    f"plain, true sentence about that lead's signal (for example '{SIGNAL_EXAMPLE}'), or with nothing for a lead "
+    "without one, so the rest must read well without it and must not repeat it. Never write anything else about "
+    "what the person posted, commented on or liked: you do not know what any post said.")
+
 
 def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                    brief: CampaignBrief, previous: Sequence | None = None,
-                   critique: Critique | None = None, steps: int = 0) -> Sequence:
-    """`steps`: the campaign's outreach steps send emails 1..steps (0: no say, 3-4 as usual)."""
+                   critique: Critique | None = None, steps: int = 0, signals: bool = False) -> Sequence:
+    """`steps`: the campaign's outreach steps send emails 1..steps (0: no say, 3-4 as usual). `signals`: the
+    leads come from LinkedIn signals, and email 1 opens with {{signal_line}}."""
     parts = [
         block("business_brain", brain),
         block("campaign_icp", campaign_icp),
@@ -32,6 +42,8 @@ def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
         )
     if steps > 3:
         parts.append(f"The campaign's outreach steps send emails 1 to {steps}: write exactly {steps} steps.")
+    if signals:
+        parts.append(SIGNAL_RULE.format(where="the body of email 1 (right after the greeting line)"))
     return llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
                           schema=Sequence, effort=settings.effort["copywriter"])
 
@@ -65,7 +77,8 @@ def write_challenger(llm: LLM, settings: Settings, brain: BusinessBrain, campaig
 
 def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                    brief: CampaignBrief, seq: Sequence | None, previous: LinkedInCopy | None = None,
-                   issues: list[CritiqueIssue] | None = None, keys: list[str] | None = None) -> LinkedInCopy:
+                   issues: list[CritiqueIssue] | None = None, keys: list[str] | None = None,
+                   signals: bool = False) -> LinkedInCopy:
     """The LinkedIn invitation note and messages, in the same voice and on the same proof as the emails.
     `seq` is None for a LinkedIn-only campaign; `keys` are the copy keys its outreach steps use."""
     parts = [
@@ -74,8 +87,11 @@ def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
         block("campaign_brief", brief),
         block("email_sequence", seq if seq is not None else
               "None: this campaign runs on LinkedIn only. Use only the standard placeholders "
-              "(first_name, last_name, company_name, title, sender_first_name, sender_company)."),
+              "(first_name, last_name, company_name, title, sender_first_name, sender_company"
+              + (", signal_line" if signals else "") + ")."),
     ]
+    if signals:
+        parts.append(SIGNAL_RULE.format(where="the invitation note (when there is one) and message_1"))
     if keys:
         extra = [k for k in keys if k.startswith("message_") and k[8:].isdigit() and int(k[8:]) > 2]
         parts.append(block("texts_the_outreach_steps_use", keys))

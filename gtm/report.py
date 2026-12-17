@@ -109,7 +109,14 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
         "follow_ups_next_7d": len(due_soon), "open_questions": open_questions,
         "linkedin": linkedin,
         "sequence": sequence_counts(client_dir, since, t),
+        "signals": signal_counts(client_dir, since, t),
     }
+
+
+def signal_counts(client_dir: Path, since: datetime, until: datetime | None = None) -> dict:
+    """What the Signal Scout checked and added (gtm/signals.py)."""
+    from gtm.signals import counts
+    return counts(client_dir, since, until)
 
 
 def sequence_counts(client_dir: Path, since: datetime, until: datetime | None = None) -> dict:
@@ -163,6 +170,9 @@ def to_markdown(r: dict, tz: str = "UTC") -> str:
         lines += [f"Outreach steps: {sq.get('visits', 0)} profile visits, {sq.get('follows', 0)} follows, "
                   f"{sq.get('likes', 0)} post likes, {sq.get('emails', 0)} emails; {sq.get('finished', 0)} people "
                   f"finished their steps.", ""]
+    from gtm.signals import summary
+    if line := summary(r.get("signals") or {}):
+        lines += [line, ""]
     if r["campaigns"]:
         lines += ["## By campaign", "", "| Campaign | Replies | Positive | Meetings | Drafts waiting |",
                   "|---|---|---|---|---|"]

@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 from gtm.sequence import counts as seq_counts
+from gtm.signals import counts as signal_counts
 from gtm.meetings import _at, campaign_meetings
 
 UTC = timezone.utc
@@ -143,6 +144,7 @@ def build(client_dir: Path, at: datetime) -> dict:
         "linkedin": {"invites": li["invites"], "accepted": li["accepted"], "messages": li["messages"],
                      "replies": linkedin_replies},
         "sequence": seq_counts(client_dir, since, at),
+        "signals": signal_counts(client_dir, since, at),
         "upcoming_meetings": len(upcoming), "drafts_waiting": drafts,
         "highlights": highlights, "emailed": False,
     }
@@ -163,6 +165,9 @@ def to_markdown(r: dict, client: str) -> str:
     if any(sq.get(k) for k in ("visits", "follows", "likes")):
         lines += [f"Outreach steps: {sq.get('visits', 0)} profile visits, {sq.get('follows', 0)} follows, "
                   f"{sq.get('likes', 0)} post likes.", ""]
+    from gtm.signals import summary
+    if line := summary(r.get("signals") or {}):
+        lines += [line, ""]
     if r["by_campaign"]:
         lines += ["## By campaign", "", "| Campaign | Meetings | Held | Replies | Positive | Spend to date |",
                   "|---|---|---|---|---|---|"]

@@ -31,12 +31,23 @@ def research_account(llm: LLM, settings: Settings, lead: Lead, icp: CampaignICP,
 
 def personalize(llm: LLM, settings: Settings, leads: list[Lead], notes: str,
                 variables: list[PersonalizationVariable], icp: CampaignICP) -> Personalization:
+    from gtm.signals import signal_line
+    rows = []
+    for lead in leads:
+        row = {"key": lead.key, "first_name": lead.first_name, "title": lead.title, "company": lead.company_name}
+        if lead.signal and signal_line(lead):
+            row["linkedin_signal"] = {"what_they_did": lead.signal.get("text", ""),
+                                      "first_line_already_says": signal_line(lead)}
+        rows.append(row)
+    has_signal = any("linkedin_signal" in r for r in rows)
     prompt = "\n\n".join([
         block("variables", [v.model_dump() for v in variables]),
         block("campaign", {"trigger": icp.trigger.name, "angle": icp.angle_hypothesis}),
         block("research_notes", notes or NOTHING_FOUND),
-        block("leads", [{"key": lead.key, "first_name": lead.first_name, "title": lead.title,
-                         "company": lead.company_name} for lead in leads]),
+        block("leads", rows),
+        *(["A lead's linkedin_signal is what the engine saw them do on LinkedIn, and it is true. The email "
+           "already opens with first_line_already_says, so do not repeat it, and never add anything about what "
+           "a post or comment said: only the words given here are known."] if has_signal else []),
         f"Fill every variable for each of the {len(leads)} leads.",
     ])
     return llm.structured(system=skill("personalizer"), prompt=prompt, schema=Personalization,
