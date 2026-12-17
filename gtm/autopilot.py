@@ -304,7 +304,7 @@ class Autopilot:
         from gtm.chat import NAMES
         why = "the autopilot is off" if not self.cfg.enabled else "it is set to manual"
         self._wait(cs, f"a person to tell @{NAMES.get(agent, agent)} to go ahead in the chat ({why})")
-        return None
+        return
 
     # ------------------------------------------------------------------ state
     def _load_state(self) -> dict:
@@ -463,7 +463,7 @@ class Autopilot:
                     step()
                 except OutOfBudget:
                     raise
-                except Exception as exc:  # noqa: BLE001 - one failing step must not stop the others
+                except Exception as exc:
                     if "credit balance is too low" in str(exc):
                         raise OutOfBudget("the Anthropic account is out of credit: top it up in the Claude "
                                           "Console (Plans & Billing); every agent is paused until then") from exc
@@ -589,7 +589,7 @@ class Autopilot:
         if self._calendar_obj is None and self.cfg.booking.enabled:
             try:
                 self._calendar_obj = calendar_from_env(self.cfg.booking, self.store.client)
-            except Exception as exc:  # noqa: BLE001 - no calendar: replies wait for a person instead
+            except Exception as exc:
                 log.warning("Calendar not available: %s", exc)
         return self._calendar_obj if self.cfg.booking.enabled else None
 
@@ -607,7 +607,7 @@ class Autopilot:
         try:
             state["busy"] = calendar.busy(t, t + timedelta(days=rules.days_ahead + 1))
             state["calendar"] = calendar
-        except Exception as exc:  # noqa: BLE001 - a calendar outage means people book by hand this run
+        except Exception as exc:
             log.warning("Could not read the calendar: %s", exc)
             self.report.errors.append(f"calendar: {exc}")
         return state
@@ -663,7 +663,7 @@ class Autopilot:
                                        f"{brain.company_name} <> {email.split('@')[1]}"
                 info = calendar.book(slot, title=title, attendee=email,
                                      description=f"Booked from your reply to {brain.company_name}.\n\n{d.summary}")
-            except Exception as exc:  # noqa: BLE001 - never confirm a meeting that was not booked
+            except Exception as exc:
                 d.needs_human = True
                 log.warning("Booking %s for %s failed: %s", slot.id, email, exc)
                 return f"booking failed ({exc}): a person books"
@@ -697,14 +697,14 @@ class Autopilot:
                "meeting_action": getattr(d, "meeting_action", "none")}
         try:
             sender.set_interest(rec["campaign_id"], lead, d.category)
-        except Exception as exc:  # noqa: BLE001 - interest marking is a nicety
+        except Exception as exc:
             log.warning("Could not set interest for %s: %s", lead, exc)
         if d.category in STOP and lead:
             self._suppress(lead)
             if d.category == "unsubscribe":
                 try:
                     sender.block(lead)
-                except Exception as exc:  # noqa: BLE001 - the suppression file still protects them
+                except Exception as exc:
                     log.warning("Could not blocklist %s: %s", lead, exc)
             row["status"] = "suppressed"
         if d.category in ANSWERED and d.answer.strip():
@@ -721,11 +721,11 @@ class Autopilot:
         if d.category == "out_of_office":
             try:
                 out_of_office(self, name, rec, r, d, lead)          # check in the day after they are back
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("Out-of-office follow-up for %s failed: %s", lead, exc)
         try:
             self._after_reply(name, r, d, lead, leads_by_email or {})
-        except Exception as exc:  # noqa: BLE001 - the pipeline and follow-ups must not lose the reply itself
+        except Exception as exc:
             log.warning("Pipeline update for %s failed: %s", lead, exc)
         self._emit("reply.handled", name, category=d.category, status=row["status"], needs_human=d.needs_human)
         return row
@@ -884,7 +884,7 @@ class Autopilot:
             rec.update(new)
             if text:
                 self.report.actions.append(f"{name}: {text}")
-        except Exception as exc:  # noqa: BLE001 - a settings refresh must not stop the guard
+        except Exception as exc:
             log.warning("Could not update %s sending plan: %s", name, exc)
         if rec.get("settings_version", 0) >= SETTINGS_VERSION:
             return
@@ -892,13 +892,13 @@ class Autopilot:
         if not rec.get("schedule"):            # no lead locations to go by: the brief's regions decide
             try:
                 data = sender.update_campaign(rec["campaign_id"], sending_settings(self.pipe._brief(name))) or {}
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("Could not update %s sending hours: %s", name, exc)
                 return
         try:                                   # separate calls: a rejected field must not undo the others
             data = sender.update_campaign(rec["campaign_id"], GAP_SETTINGS) or data
             gap = True
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("Instantly did not take the random gap for %s: %s", name, exc)
             gap = False
         header = bool(rec.get("unsubscribe_header"))
@@ -906,7 +906,7 @@ class Autopilot:
             try:
                 data = sender.update_campaign(rec["campaign_id"], UNSUBSCRIBE_HEADER) or data
                 header = True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("Instantly did not take the unsubscribe header for %s: %s", name, exc)
         rec.update(settings_version=SETTINGS_VERSION, unsubscribe_header=header, gap=gap,
                    **({"organization": data["organization"]} if isinstance(data, dict) and data.get("organization")
@@ -1027,7 +1027,7 @@ class Autopilot:
                 self._run_challenger(name, cs)
             except OutOfBudget:
                 raise
-            except Exception as exc:  # noqa: BLE001 - one campaign's test must not stop the others
+            except Exception as exc:
                 log.exception("Challenger for %s failed", name)
                 self.report.errors.append(f"{name}: challenger: {type(exc).__name__}: {exc}")
             self._put(name, cs)
@@ -1264,7 +1264,7 @@ class Autopilot:
                 try:
                     raw = sender.campaign_stats(rec["campaign_id"]).raw or {}
                     n = max(0, int(raw.get("leads_count") or 0) - int(raw.get("contacted_count") or 0))
-                except Exception as exc:  # noqa: BLE001 - unknown means "assume none waiting"
+                except Exception as exc:
                     log.warning("Could not read %s's waiting leads: %s", name, exc)
             cache[name] = n
         return cache[name]
@@ -1286,7 +1286,7 @@ class Autopilot:
                        "people_for_one_test_round": 2 * self.cfg.test_sample_per_variant,
                        "max_campaigns": self.cfg.max_active_campaigns,
                        "runway_days": self.cfg.runway_days}
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("Could not read sending capacity: %s", exc)
         self.__dict__["_capacity"] = out
         return out
@@ -1346,14 +1346,14 @@ class Autopilot:
         if not counts.get("uploaded"):
             cs.retired = True
             cs.stop_reason = cs.stop_reason or why
-            return None
+            return
         cs.filled_at = cs.filled_at or now()
         if not cs.list_done:
             cs.list_done = True
             cs.stop_reason = cs.stop_reason or (f"list complete: {counts['uploaded']} people uploaded; {why}; "
                                                 "Instantly keeps sending the sequence")
             self.report.actions.append(f"{name}: list complete ({why}); its place goes to the next campaign")
-        return None
+        return
 
     def _progress(self, name: str) -> int:
         """Leads that got somewhere: checked emails and people who fit."""
@@ -1577,7 +1577,7 @@ class Autopilot:
             from gtm.placement import before_launch
             try:
                 before_launch(self)
-            except Exception as exc:  # noqa: BLE001 - a test that cannot run never blocks a launch
+            except Exception as exc:
                 log.warning("Placement test before launch failed: %s", exc)
         r = self.pipe.launch(name, activate=(cfg.auto_activate or told) and rec.get("status") != "active")
         live = r.activated or rec.get("status") == "active"

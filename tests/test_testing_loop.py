@@ -1,17 +1,31 @@
 """Capacity, lead runway, test checkpoints, champion/challenger and fewer, bigger campaigns."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 from conftest import FakeLLM, make_critique, make_sequence
-from test_autopilot import SLUG, _live, cfg, client, make_pipe, planned  # noqa: F401 - fixtures
+from test_autopilot import (  # noqa: F401 - fixtures
+    SLUG,
+    _live,
+    cfg,
+    client,
+    make_pipe,
+    planned,
+)
 from test_phase2 import FakeSender
 
 from gtm.autopilot import Autopilot, CampaignState
 from gtm.capacity import add_business_days, checkpoint_due, runway, variant_stats
 from gtm.operator import LaunchRecord, build_sequences
 from gtm.providers.base import CampaignStats, SenderAccount
-from gtm.schemas import (CampaignPlan, CampaignVerdict, Challenger, PerformanceReport, Review, Sequence,
-                         Variant)
+from gtm.schemas import (
+    CampaignPlan,
+    CampaignVerdict,
+    Challenger,
+    PerformanceReport,
+    Review,
+    Sequence,
+    Variant,
+)
 
 
 # --------------------------------------------------------------------------- pure rules
@@ -31,9 +45,9 @@ def test_variant_stats_count_people_from_the_first_step():
 
 def test_a_checkpoint_waits_for_the_whole_sequence_and_late_replies():
     reached = "2026-12-01T10:00:00+00:00"                            # a Tuesday
-    due, when = checkpoint_due(reached, 12, 3, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
-    assert not due and when == add_business_days(datetime(2026, 12, 13, 10, tzinfo=timezone.utc), 3)
-    assert checkpoint_due(reached, 12, 3, now=datetime(2026, 12, 17, 11, tzinfo=timezone.utc))[0]
+    due, when = checkpoint_due(reached, 12, 3, now=datetime(2026, 12, 15, tzinfo=UTC))
+    assert not due and when == add_business_days(datetime(2026, 12, 13, 10, tzinfo=UTC), 3)
+    assert checkpoint_due(reached, 12, 3, now=datetime(2026, 12, 17, 11, tzinfo=UTC))[0]
 
 
 def test_switched_off_versions_stay_in_place_in_instantly():
@@ -207,6 +221,6 @@ def test_new_campaigns_wait_out_the_cooldown(client, settings, campaign_icp):
     llm = FakeLLM({"CampaignPlan": [CampaignPlan(campaigns=[planned("SaaS founders")], skipped_ideas=[])]})
     ap = _ap(client, settings, llm, LoopSender(), max_active_campaigns=2)
     ap._put(SLUG, CampaignState(stage="live", last_verdict_at="2026-12-01T00:00:00+00:00"))
-    ap.state["last_planned_at"] = datetime.now(timezone.utc).isoformat()
+    ap.state["last_planned_at"] = datetime.now(UTC).isoformat()
     ap.plan()
     assert llm.calls == []

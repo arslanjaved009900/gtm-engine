@@ -13,7 +13,7 @@ sequence, and `wait_business_days` more have passed for late replies.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 
 @dataclass
@@ -82,9 +82,9 @@ def checkpoint_due(reached_at: str, sequence_days: int, wait_business_days: int,
     `sequence_days` after the first) and `wait_business_days` more for late replies."""
     start = datetime.fromisoformat(reached_at)
     if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
+        start = start.replace(tzinfo=UTC)
     due = add_business_days(start + timedelta(days=sequence_days), wait_business_days)
-    return (now or datetime.now(timezone.utc)) >= due, due
+    return (now or datetime.now(UTC)) >= due, due
 
 
 def next_variant_id(taken: list[str]) -> str:

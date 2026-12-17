@@ -52,9 +52,9 @@ def widen_search(llm: LLM, settings: Settings, brain: BusinessBrain, icp: Campai
         block("funnel_so_far", funnel),
         block("widen_options_from_the_plan", widen_options or "None given."),
         block("lead_source", SOURCE_LIMITS.get(lead_source, lead_source or "unknown")),
-        f"This campaign's search ran out (widening round {round_no}). Follow 'Widening a campaign' in your "
-        "instructions: return new search filters for the SAME persona and offer that find more people like "
-        "the ones who fit, nearest step first.",
+        (f"This campaign's search ran out (widening round {round_no}). Follow 'Widening a campaign' in your "
+         "instructions: return new search filters for the SAME persona and offer that find more people like "
+         "the ones who fit, nearest step first."),
     ])
     return llm.structured(system=skill("campaign_strategist"), prompt=prompt,
                           schema=WidenedSearch, effort=settings.effort["strategist"])
