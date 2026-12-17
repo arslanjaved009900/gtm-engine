@@ -615,3 +615,15 @@ def test_the_feed_merges_the_apps_own_activity_file(tmp_path):
     assert [r["kind"] for r in agentspec._activity_rows(tmp_path)] == ["agent_created", "leads_found"]
     agentspec.activity(tmp_path, "suggestion", "x")
     assert len((tmp_path / "activity_app.jsonl").read_text().splitlines()) == 1   # never written by the engine
+
+
+def test_csv_agent_reads_its_list_and_never_searches_without_a_target(tmp_path):
+    from gtm.agentspec import seed_list, sourcing_on
+    (tmp_path / "agent.json").write_text(json.dumps({"sourcing": "on", "source": {"kind": "csv"}, "icp": {}}))
+    (tmp_path / "seed_leads.jsonl").write_text(
+        json.dumps({"name": "Ada Lovelace", "company": "Acme", "email": "ada@acme.com"}) + "\nnot json\n")
+    assert [r["email"] for r in seed_list(tmp_path)] == ["ada@acme.com"]
+    assert not sourcing_on(tmp_path)
+    (tmp_path / "agent.json").write_text(json.dumps({"sourcing": "on", "source": {"kind": "csv"},
+                                                     "icp": {"job_titles": ["CFO"]}}))
+    assert sourcing_on(tmp_path)
