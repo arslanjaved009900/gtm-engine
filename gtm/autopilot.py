@@ -463,7 +463,7 @@ class Autopilot:
             # frees its slot, and the strategist fills it now instead of an hour later.
             for step in (self.chat, self.agent_setup, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
-                         self.challengers, self.weekly_report, self.plan, self.advance_all, self.plan):
+                         self.challengers, self.weekly_report, self.signals, self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:
@@ -517,6 +517,12 @@ class Autopilot:
         """Agents made in the app's Create Agent wizard (agent.json, see gtm/agentspec.py)."""
         from gtm import agentspec
         agentspec.sync(self)
+
+    def signals(self) -> None:
+        """Signal Scout: agents watching LinkedIn signals find their leads, once a day, before list building
+        (see gtm/signals.py)."""
+        from gtm.signals import run
+        run(self)
 
     def send_approved(self) -> None:
         """Drafts a person approved in the app go out; the autonomy ladder (gtm/approvals.py)."""

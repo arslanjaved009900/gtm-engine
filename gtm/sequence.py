@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from gtm.leads import Lead, LeadStore, now
+from gtm.leads import Lead, LeadStore, contact_key, now
 
 log = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -569,7 +569,7 @@ class SequenceRunner:
         gate = agentspec.ContactGate(cdir)
         store = LeadStore(cdir)
         all_leads = store.load()
-        ctx = Ctx(name, cdir, seq, {x.email.lower(): x for x in all_leads if x.email},
+        ctx = Ctx(name, cdir, seq, {contact_key(x): x for x in all_leads if contact_key(x)},
                   _load(cdir / "sequence_state.json", {}))
         if not isinstance(ctx.state, dict):
             ctx.state = {}
@@ -582,7 +582,7 @@ class SequenceRunner:
         ready = ("qualified", "researched", "uploaded") if not uses_email(ctx.seq) else ("researched", "uploaded")
         t, entered = self.now(), 0
         for lead in all_leads:
-            email = lead.email.lower()
+            email = contact_key(lead)              # 'li:<id>' for a LinkedIn-only lead with no email
             if not email or email in ctx.state or lead.status not in ready or not gate.allows(lead):
                 continue
             ctx.state[email] = {"node": ctx.seq["start"], "entered_at": _iso(t), "since": _iso(t), "history": [],

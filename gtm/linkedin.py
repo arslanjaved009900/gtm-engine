@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from gtm.leads import Lead, LeadStore, jsonl_lines, now
+from gtm.leads import Lead, LeadStore, contact_key, jsonl_lines, now
 from gtm.providers.unipile import (CannotInviteYet, Disconnected, InviteLimit, NotFound, PushBack, Throttled, Unipile,
                                    UnipileError, public_identifier, trim_note)
 
@@ -57,10 +57,18 @@ DEFAULT_MESSAGES = 20
 HARD_MAX_VISITS = 40
 HARD_MAX_FOLLOWS = 20
 HARD_MAX_LIKES = 20
+# The Signal Scout (gtm/signals.py) reads LinkedIn through the same accounts: its searches (every search,
+# post list and reactions/comments page is one call) and the profiles it reads have their own daily caps per
+# account, shared by every agent that uses the account.
+DEFAULT_SEARCHES = 30
+HARD_MAX_SEARCHES = 60
+DEFAULT_PROFILE_READS = 30
+HARD_MAX_PROFILE_READS = 60
 # action kind -> (today's counter in linkedin/state.json, the account's daily setting)
 KINDS = {"invite": ("invites_today", "daily_invites"), "message": ("messages_today", "daily_messages"),
          "visit": ("visits_today", "daily_visits"), "follow": ("follows_today", "daily_follows"),
-         "like": ("likes_today", "daily_likes")}
+         "like": ("likes_today", "daily_likes"), "search": ("searches_today", "daily_searches"),
+         "profile": ("profiles_today", "daily_profile_reads")}
 DEFAULT_HOURS = "09:00-18:00"
 PAUSE_HOURS = 48                 # rest after LinkedIn pushes back
 INVITE_EXPIRE_DAYS = 30          # an invitation not accepted by then ends the lead's LinkedIn steps
@@ -173,6 +181,8 @@ def accounts(client_dir: Path, default_tz: str = "America/New_York") -> list[dic
                     "daily_visits": cap("daily_visits", HARD_MAX_VISITS, HARD_MAX_VISITS),
                     "daily_follows": cap("daily_follows", HARD_MAX_FOLLOWS, HARD_MAX_FOLLOWS),
                     "daily_likes": cap("daily_likes", HARD_MAX_LIKES, HARD_MAX_LIKES),
+                    "daily_searches": cap("daily_searches", DEFAULT_SEARCHES, HARD_MAX_SEARCHES),
+                    "daily_profile_reads": cap("daily_profile_reads", DEFAULT_PROFILE_READS, HARD_MAX_PROFILE_READS),
                     "timezone": _zone(a.get("timezone") or default_tz, _zone(default_tz)),
                     "working_hours": a.get("working_hours") or DEFAULT_HOURS,
                     "enabled": bool(a.get("enabled", True))})
@@ -247,11 +257,15 @@ class AccountBook:
             e.update(status="ok", paused_until="", reason="")
         if e.get("invites_paused_until") and (_at(e["invites_paused_until"]) or at) <= at:
             e.pop("invites_paused_until")
+        if e.get("searches_paused_until") and (_at(e["searches_paused_until"]) or at) <= at:
+            e.pop("searches_paused_until")
         return e
 
     def left(self, acc: dict, kind: str, at: datetime) -> int:
         e = self.entry(acc, at)
         if kind == "invite" and e.get("invites_paused_until"):
+            return 0
+        if kind in ("search", "profile") and e.get("searches_paused_until"):
             return 0
         counter, setting = KINDS.get(kind, KINDS["message"])
         return max(0, int(acc.get(setting, 0)) - int(e.get(counter, 0)))
@@ -271,6 +285,11 @@ class AccountBook:
         self.entry(acc, at).update(invites_paused_until=_iso(at + timedelta(hours=PAUSE_HOURS)),
                                    reason=reason[:300])
 
+    def pause_searches(self, acc: dict, reason: str, at: datetime) -> None:
+        """LinkedIn's search limit: no signal searches for PAUSE_HOURS; invitations and messages go on."""
+        self.entry(acc, at).update(searches_paused_until=_iso(at + timedelta(hours=PAUSE_HOURS)),
+                                   reason=reason[:300])
+
     def disconnect(self, acc: dict, reason: str, at: datetime) -> None:
         self.entry(acc, at).update(status="disconnected", paused_until="", reason=reason[:300])
 
@@ -283,8 +302,10 @@ def render(template: str, lead: Lead, sender_first: str, fallbacks: dict[str, st
            sender_company: str = "") -> str:
     """Fill the placeholders the emails use. A missing value takes the variable's fallback, else nothing."""
     from gtm.checks import VAR_RE
+    from gtm.signals import signal_line
     values = {"first_name": lead.first_name, "last_name": lead.last_name, "company_name": lead.company_name,
               "title": lead.title, "sender_first_name": sender_first, "sender_company": sender_company,
+              "signal_line": signal_line(lead),
               **{k: v for k, v in lead.variables.items() if v}}
     text = VAR_RE.sub(lambda m: values.get(m.group(1)) or fallbacks.get(m.group(1), ""), template or "")
     text = re.sub(r"[ \t]+([,.!?])", r"\1", re.sub(r"[ \t]{2,}", " ", text))
@@ -330,7 +351,7 @@ class LinkedInRunner:
 
     def _leads(self, name: str) -> dict[str, Lead]:
         if name not in self._lead_cache:
-            self._lead_cache[name] = {x.email.lower(): x for x in LeadStore(self._cdir(name)).load() if x.email}
+            self._lead_cache[name] = {contact_key(x): x for x in LeadStore(self._cdir(name)).load() if contact_key(x)}
         return self._lead_cache[name]
 
     def _wait(self, text: str) -> None:
@@ -463,7 +484,7 @@ class LinkedInRunner:
             if v.get("account_id") in load:
                 load[v["account_id"]] += 1
         for lead in LeadStore(cdir).load():
-            email = lead.email.lower()
+            email = contact_key(lead)
             if not email:
                 continue
             row = st.get(email)

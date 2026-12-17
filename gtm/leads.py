@@ -57,6 +57,9 @@ class Lead(BaseModel):
     fallback_variables: list[str] = Field(default_factory=list)
     status: Status = "found"
     reject_reason: str = ""
+    signal: dict[str, str] | None = Field(
+        default=None, description="The LinkedIn signal that found this lead (gtm/signals.py): group, text, url, at, "
+                                  "and the plain facts the first message may use (action, topic, by).")
     updated_at: str = Field(default_factory=now)
 
     def reject(self, reason: str) -> None:
@@ -64,6 +67,16 @@ class Lead(BaseModel):
 
     def move(self, status: Status) -> None:
         self.status, self.updated_at = status, now()
+
+
+def contact_key(lead: Lead) -> str:
+    """The key a lead's outreach steps are filed under: its email, or for a lead found on LinkedIn with no
+    email (a LinkedIn-only agent needs none) 'li:<public id>'. '' when it has neither."""
+    if lead.email:
+        return lead.email.strip().lower()
+    from gtm.providers.unipile import public_identifier
+    pid = public_identifier(lead.linkedin_url)
+    return f"li:{pid.lower()}" if pid else ""
 
 
 class LeadStore:

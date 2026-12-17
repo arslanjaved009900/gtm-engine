@@ -43,7 +43,8 @@ What an agent changes, compared with a campaign the Strategist planned:
 7. Limits: the agent's own daily invitations, LinkedIn messages and emails, never above the accounts' caps.
 8. Instructions: the active ones go into every sub-agent prompt for the campaign (ICP Strategist and
    Copywriter through the brief's notes, List Qualifier, Reply Handler, Performance Analyst).
-9. Source "signals" is stored as it is; the agent runs off its ICP.
+9. Signals: an agent whose source is "signals", or whose `signals` lists are not empty, also finds leads
+   from LinkedIn intent signals once a day (gtm/signals.py); stats.json gets "signals" per group.
 
 Campaigns without agent.json send, source and decide exactly as before; they only get stats.json and
 activity.jsonl.
@@ -980,7 +981,14 @@ def stats(client_dir: Path, name: str, meetings: list | None = None, at=None) ->
             "totals": {"invites_sent": sum(ev["invites_sent"].values()),
                        "messages_sent": sum(ev["messages_sent"].values()),
                        "emails_sent": sum(ev["emails_sent"].values())},
-            "daily": daily, "updated_at": now()}
+            "daily": daily, **({"signals": sig} if (sig := _signals(client_dir, name)) else {}),
+            "updated_at": now()}
+
+
+def _signals(client_dir: Path, name: str) -> dict:
+    """{group: {found, added, last_at}} from the Signal Scout's state (empty when the agent has none)."""
+    from gtm.signals import totals
+    return totals(_cdir(client_dir, name))
 
 
 FEED = (("invites_sent", "invites_sent", "LinkedIn invitation{s} sent"),
