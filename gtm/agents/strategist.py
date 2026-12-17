@@ -21,7 +21,7 @@ SOURCE_LIMITS = {
 
 def plan_campaigns(llm: LLM, settings: Settings, brain: BusinessBrain, general_icp: GeneralICP, *,
                    existing: list[dict], learnings: list[str], how_many: int, guidance: str = "",
-                   lead_pools: list[dict] | None = None, lead_source: str = "") -> CampaignPlan:
+                   lead_pools: list[dict] | None = None, lead_source: str = "", linkedin: bool = False) -> CampaignPlan:
     prompt = "\n\n".join([
         block("business_brain", brain),
         block("general_icp", general_icp),
@@ -30,6 +30,9 @@ def plan_campaigns(llm: LLM, settings: Settings, brain: BusinessBrain, general_i
         block("lead_pools", lead_pools or "None yet."),
         block("lead_source", SOURCE_LIMITS.get(lead_source, lead_source or "unknown")),
         *([block("guidance_from_the_account_lead", guidance)] if guidance.strip() else []),
+        *([block("linkedin_accounts", "The client has a connected LinkedIn account. You may set channels to "
+                                      "'email+linkedin' for a campaign whose persona is active on LinkedIn; "
+                                      "otherwise keep 'email'.")] if linkedin else []),
         f"Plan up to {how_many} new campaign(s), best first. Do not repeat or overlap an existing campaign.",
     ])
     return llm.structured(system=skill("campaign_strategist"), prompt=prompt,

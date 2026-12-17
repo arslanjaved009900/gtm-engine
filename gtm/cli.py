@@ -462,6 +462,29 @@ def cmd_calendar_check(args, settings: Settings) -> None:
         print(f"  {s.label(args.lead_tz or rules.host_timezone)}  ({s.id})")
 
 
+def cmd_linkedin_check(args, settings: Settings) -> None:
+    """The client's LinkedIn accounts and their status in Unipile (names and statuses only)."""
+    from gtm.linkedin import AccountBook, accounts
+    from gtm.providers.unipile import Unipile, UnipileError
+    store = _store(settings, args.client)
+    accts = accounts(store.dir)
+    if not accts:
+        sys.exit("No LinkedIn account connected for this client yet: connect one on the LinkedIn page.")
+    client = Unipile.from_env(args.client)
+    if client is None:
+        sys.exit("Set UNIPILE_API_KEY on the admin keys page first.")
+    engine = AccountBook(store.dir).data
+    for a in accts:
+        try:
+            status = Unipile.account_status(client.account(a["account_id"]))
+        except UnipileError as exc:
+            status = f"error: {str(exc)[:120]}"
+        local = (engine.get(a["account_id"]) or {}).get("status", "not used yet")
+        print(f"{a['name']}: {status} in Unipile; engine: {local}; "
+              f"{'enabled' if a['enabled'] else 'disabled'}, {a['daily_invites']} invites and "
+              f"{a['daily_messages']} messages a day, {a['working_hours']} {a['timezone']}")
+
+
 def cmd_meeting(args, settings: Settings) -> None:
     """A person records how a booked meeting went: held, no-show or cancelled."""
     from datetime import datetime, timezone
@@ -693,6 +716,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("calendar-check", help="Show the free times the agent would offer for a client.")
     s.add_argument("client"); s.add_argument("--lead-tz", default=None)
     s.add_argument("--count", type=int, default=6); s.set_defaults(func=cmd_calendar_check)
+    s = sub.add_parser("linkedin-check", help="List the client's LinkedIn accounts and their Unipile status.")
+    s.add_argument("client"); s.set_defaults(func=cmd_linkedin_check)
     s = sub.add_parser("meeting", help="Record how a booked meeting went.")
     s.add_argument("client"); s.add_argument("email"); s.add_argument("outcome", choices=["held", "no-show", "cancelled"])
     s.add_argument("--by", required=True); s.set_defaults(func=cmd_meeting)

@@ -38,6 +38,11 @@ MAX_EDITED_SHARE = 0.2
 CHANNEL_SENDERS: dict[str, Callable] = {}
 
 
+class SendLater(Exception):
+    """Raised by a channel sender when the answer cannot go out yet but will later (outside the account's
+    hours, today's cap reached, the account resting): the row stays approved for a later run."""
+
+
 def register_channel_sender(channel: str, fn: Callable) -> None:
     CHANNEL_SENDERS[channel] = fn
 
@@ -109,7 +114,11 @@ def _send_one(ap, campaign: str, row: dict) -> str | None:
         if fn is None:
             # TODO(linkedin): sent once gtm.linkedin registers its sender (see CHANNEL_SENDERS above).
             return "wait"
-        fn(ap, campaign, row, text)
+        try:
+            fn(ap, campaign, row, text)
+        except SendLater as exc:
+            log.info("Approved %s reply %s waits: %s", channel, row.get("reply_id"), exc)
+            return "wait"
         return None
     sender = ap._sender()
     if sender is None or not hasattr(sender, "send_reply"):
