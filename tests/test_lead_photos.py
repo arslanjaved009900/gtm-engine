@@ -184,3 +184,10 @@ def test_a_profile_visit_step_stores_the_photo(client, settings):
     fake.profiles["pat-1"]["profile_picture_url"] = PHOTO
     seq_ap(client, settings, fake, [MON_10_NY]).sequences()
     assert LeadStore(folder).load()[0].photo_url == PHOTO
+
+
+def test_a_fresh_linkedin_photo_replaces_an_expired_one():
+    from gtm.leads import Lead
+    lead = Lead(key="k", source="apollo", source_id="1", photo_url="https://media.licdn.com/a.jpg?e=1")
+    assert lead.fill_images("https://media.licdn.com/a.jpg?e=2") == ["photo_url"]
+    assert lead.fill_images("https://other.example/b.jpg") == []

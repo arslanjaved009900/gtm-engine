@@ -82,11 +82,13 @@ class Lead(BaseModel):
 
     def fill_images(self, photo_url: str = "", company_logo_url: str = "") -> list[str]:
         """Take a profile photo or company logo a source gave: only into an empty field, and only a valid
-        http(s) link (a known picture is never replaced by nothing). Returns the fields changed."""
+        http(s) link (a known picture is never replaced by nothing). A LinkedIn-hosted picture expires, so a
+        fresh LinkedIn link replaces an older one. Returns the fields changed."""
         changed = []
         for field, value in (("photo_url", photo_url), ("company_logo_url", company_logo_url)):
             url = image_url(value)
-            if url and not getattr(self, field):
+            old = getattr(self, field)
+            if url and (not old or (url != old and "licdn.com" in old and "licdn.com" in url)):
                 setattr(self, field, url)
                 changed.append(field)
         if changed:
