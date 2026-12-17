@@ -20,6 +20,11 @@ derived from, whether the preview was seeded, a pending "find more leads"), and 
 `stats.json` (the Agents list's numbers and a 90-day daily series) and appends to `activity.jsonl` (the last
 500 events). For agents it also proposes actions in `suggestions.json` and works through `requests.json`.
 
+Every file has exactly one writer, because a run pushes whole files back: the app appends its own events to
+`activity_app.jsonl` (readers merge both feeds), records the person's decisions on suggestions in
+`suggestions_state.json`, and writes `requests.json`; the engine records what it did with each request in
+`requests_done.json` and never rewrites requests.json.
+
 What an agent changes, compared with a campaign the Strategist planned:
 
 1. Target: the campaign ICP is built from agent.json.icp. Search filters are the person's, mapped in code;
@@ -67,6 +72,9 @@ INSTRUCTIONS_HEADING = "The customer's instructions for this agent"
 ACTIVITY = "activity.jsonl"
 SUGGESTIONS = "suggestions.json"
 REQUESTS = "requests.json"
+ACTIVITY_APP = "activity_app.jsonl"            # the app's own events: the app is its only writer
+SUGGESTIONS_STATE = "suggestions_state.json"   # the person's decisions on suggestions, written by the app
+REQUESTS_DONE = "requests_done.json"           # the engine's results for requests.json (never rewritten)
 ACTIVITY_KEEP = 500
 DAILY_DAYS = 90
 LIMIT_KEYS = ("invites_per_day", "messages_per_day", "emails_per_day")
@@ -667,16 +675,19 @@ def campaign_activity(ap, name: str, kind: str, title: str, detail: str = "", co
 
 
 def _activity_rows(campaign_dir: Path) -> list[dict]:
-    path = Path(campaign_dir) / ACTIVITY
+    """The whole feed: the engine's activity.jsonl and the app's activity_app.jsonl, oldest first. Each file
+    has one writer (the engine pushes whole files, so a shared file would lose the app's lines)."""
     out = []
-    for line in jsonl_lines(path.read_text()) if path.exists() else []:
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(r, dict):
-            out.append(r)
-    return out
+    for fname in (ACTIVITY, ACTIVITY_APP):
+        path = Path(campaign_dir) / fname
+        for line in jsonl_lines(path.read_text()) if path.exists() else []:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict):
+                out.append(r)
+    return sorted(out, key=lambda r: str(r.get("at") or ""))
 
 
 # --------------------------------------------------------------------------- requests.json
@@ -686,16 +697,26 @@ def _items(data) -> list:
     return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
 
+def _request_id(item: dict) -> str:
+    rid = str(item.get("id") or "").strip()
+    return rid or "req-" + hashlib.sha1(json.dumps(item, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def take_requests(ap, name: str, cs) -> int:
-    """Open requests from the agent's chat (campaigns/<c>/requests.json) handed to the sub-agents:
-    rewrite_copy -> the Copywriter rewrites with the feedback, rebuild_icp -> the target is written again,
-    source_more -> the list grows again. Each is marked done, with a line in the activity feed."""
+    """Open requests from the agent's chat (campaigns/<c>/requests.json, written only by the app) handed to
+    the sub-agents: rewrite_copy -> the Copywriter rewrites with the feedback, rebuild_icp -> the target is
+    written again, source_more -> the list grows again. A request is open while its id is not in
+    requests_done.json, where the engine records {"<id>": {"done_at", "result"}}; requests.json itself is
+    never rewritten. Each one done gets a line in the activity feed."""
     cdir = _cdir(ap.store.dir, name)
-    path = cdir / REQUESTS
-    raw = _read(path, {})
-    items, done = _items(raw), 0
+    items = _items(_read(cdir / REQUESTS, {}))
+    done_path = cdir / REQUESTS_DONE
+    done_map = _read(done_path, {})
+    done_map = done_map if isinstance(done_map, dict) else {}
+    done = 0
     for item in items:
-        if item.get("status", "open") != "open":
+        rid = _request_id(item)
+        if rid in done_map:
             continue
         kind, feedback = str(item.get("kind") or ""), str(item.get("feedback") or "").strip()
         if kind == "rewrite_copy":
@@ -711,14 +732,14 @@ def take_requests(ap, name: str, cs) -> int:
             cs.list_done, cs.stop_reason, cs.retired = False, "", False
             title = "Looking for more leads as you asked"
         else:
-            item.update(status="done", done_at=now(), result="unknown request")
+            done_map[rid] = {"done_at": now(), "result": "unknown request"}
             done += 1
             continue
-        item.update(status="done", done_at=now())
+        done_map[rid] = {"done_at": now(), "result": title}
         activity(cdir, "instruction_applied", title, feedback)
         done += 1
     if done:
-        _write(path, {"items": items} if not isinstance(raw, list) else items)
+        _write(done_path, done_map)
     return done
 
 
@@ -736,10 +757,12 @@ def sourced(campaign_dir: Path) -> None:
 # --------------------------------------------------------------------------- suggestions.json
 def suggest(campaign_dir: Path, kind: str, title: str, detail: str, action: dict) -> bool:
     """Propose one action to the person. One per kind: never a second open one, and never again once the
-    person dismissed it. Returns True when it was added."""
+    person dismissed it; one they applied frees its kind. The person's decisions come from
+    suggestions_state.json (written only by the app); suggestions.json is the engine's list of proposals.
+    Returns True when it was added."""
     path = Path(campaign_dir) / SUGGESTIONS
     items = _items(_read(path, {}))
-    if any(i.get("kind") == kind and i.get("status", "open") in ("open", "dismissed") for i in items):
+    if any(i.get("kind") == kind and suggestion_status(campaign_dir, i) in ("open", "dismissed") for i in items):
         return False
     sid = f"{kind}-{hashlib.sha1((kind + now()).encode()).hexdigest()[:8]}"
     items.append({"id": sid, "kind": kind, "title": title[:160], "detail": detail[:400], "action": action,
@@ -747,6 +770,15 @@ def suggest(campaign_dir: Path, kind: str, title: str, detail: str, action: dict
     _write(path, {"items": items})
     activity(campaign_dir, "suggestion", title, detail)
     return True
+
+
+def suggestion_status(campaign_dir: Path, item: dict) -> str:
+    """open, applied or dismissed: the person's decision in suggestions_state.json wins."""
+    decisions = _read(Path(campaign_dir) / SUGGESTIONS_STATE, {})
+    d = decisions.get(str(item.get("id") or "")) if isinstance(decisions, dict) else None
+    if isinstance(d, dict) and d.get("status") in ("applied", "dismissed"):
+        return d["status"]
+    return str(item.get("status") or "open")
 
 
 def review(ap) -> None:
@@ -800,7 +832,7 @@ def _review_one(ap, name: str, cdir: Path) -> None:
     counts = LeadStore(cdir).counts()
     if "email account" in waiting or "linkedin account" in waiting or "sending inboxes" in waiting:
         suggest(cdir, "connect_sender", "Connect a sender", "The agent has people ready but nothing to send from.",
-                {"type": "link", "href": "/gtm-engine/settings/integrations"})
+                {"type": "link", "href": "/gtm-engine/settings"})
     if "approve the emails" in waiting or "approve the linkedin messages" in waiting:
         suggest(cdir, "approve_copy", "Approve the messages", "The messages are written and wait for your check.",
                 {"type": "link", "href": f"{page}?tab=campaign"})

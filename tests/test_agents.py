@@ -413,14 +413,18 @@ def test_source_more_request_grows_the_list_once_and_is_marked_done(client, sett
         {"id": "q2", "kind": "rewrite_copy", "feedback": "Shorter, no jargon", "at": "2026-12-17T09:00:00Z",
          "status": "open"},
         {"id": "q3", "kind": "rebuild_icp", "feedback": "Only Canada", "at": "2026-12-17T09:00:00Z",
-         "status": "done"}]}))
+         "status": "open"}]}))
+    (folder / "requests_done.json").write_text(json.dumps({"q3": {"done_at": "2026-12-16T09:00:00Z",
+                                                                  "result": "done before"}}))
+    before = (folder / "requests.json").read_text()
     ap = ap_for(client, settings, FakeLLM({}))
     cs = CampaignState(list_done=True, stop_reason="x")
     ap._put(SLUG, cs)
     ap.agent_setup()
-    items = {i["id"]: i for i in json.loads((folder / "requests.json").read_text())["items"]}
-    assert items["q1"]["status"] == items["q2"]["status"] == "done" and items["q1"]["done_at"]
-    assert "done_at" not in items["q3"]                              # done already: left alone
+    assert (folder / "requests.json").read_text() == before         # the app's file: never rewritten
+    done = json.loads((folder / "requests_done.json").read_text())
+    assert set(done) == {"q1", "q2", "q3"} and done["q1"]["done_at"] and done["q1"]["result"]
+    assert done["q3"]["result"] == "done before"                     # done already: left alone
     cs = ap._campaign(SLUG)
     assert cs.pending_copy == "Shorter, no jargon" and not cs.list_done and not cs.stop_reason
     assert LeadStore(folder).state()["exhausted"] is False and agentspec.source_more(folder)
@@ -441,7 +445,9 @@ def test_rebuild_icp_request_writes_a_new_target_with_the_feedback(client, setti
         {"id": "q1", "kind": "rebuild_icp", "feedback": "Only Canada", "at": "x", "status": "open"}]))
     cs = CampaignState()
     assert agentspec.take_requests(ap, SLUG, cs) == 1 and cs.pending_target == "Only Canada"
-    assert json.loads((folder / "requests.json").read_text())[0]["status"] == "done"   # a list stays a list
+    assert json.loads((folder / "requests.json").read_text())[0]["status"] == "open"   # untouched
+    assert "q1" in json.loads((folder / "requests_done.json").read_text())
+    assert agentspec.take_requests(ap, SLUG, CampaignState()) == 0
     assert agentspec.ensure_icp(ap, SLUG, cs) is True and "Only Canada" in llm.calls[1][1]
     assert client.versions("campaign_icp", SLUG) == [1, 2]
 
@@ -574,14 +580,15 @@ def test_suggestions_one_per_kind_and_never_again_once_dismissed(client, setting
                              {"type": "apply", "patch": {"outreach": "on"}})
     assert not agentspec.suggest(tmp_path, "start_outreach", "Start outreach", "Ready.", {"type": "link", "href": "/"})
     path = tmp_path / "suggestions.json"
-    data = json.loads(path.read_text())
-    item = data["items"][0]
+    before = path.read_text()
+    item = json.loads(before)["items"][0]
     assert set(item) == {"id", "kind", "title", "detail", "action", "created_at", "status"} and item["status"] == "open"
-    item["status"] = "dismissed"
-    path.write_text(json.dumps(data))
+    decisions = tmp_path / "suggestions_state.json"                  # the app's file, never the engine's
+    decisions.write_text(json.dumps({item["id"]: {"status": "dismissed", "at": "x", "by": "dana"}}))
+    assert agentspec.suggestion_status(tmp_path, item) == "dismissed"
     assert not agentspec.suggest(tmp_path, "start_outreach", "Start outreach", "Ready.", {"type": "link", "href": "/"})
-    item["status"] = "applied"
-    path.write_text(json.dumps(data))
+    assert path.read_text() == before
+    decisions.write_text(json.dumps({item["id"]: {"status": "applied", "at": "x", "by": "dana"}}))
     assert agentspec.suggest(tmp_path, "start_outreach", "Start outreach again", "Ready.",
                              {"type": "apply", "patch": {"outreach": "on"}})
     kinds = [json.loads(x)["kind"] for x in (tmp_path / "activity.jsonl").read_text().splitlines()]
@@ -599,3 +606,12 @@ def test_a_paused_agent_with_everything_ready_is_offered_start_outreach(client, 
     assert start["action"] == {"type": "apply", "patch": {"outreach": "on"}}
     kinds = [json.loads(x)["kind"] for x in (folder / "activity.jsonl").read_text().splitlines()]
     assert "copy_written" in kinds and "copy_approved" in kinds and "suggestion" in kinds
+
+
+def test_the_feed_merges_the_apps_own_activity_file(tmp_path):
+    agentspec.activity(tmp_path, "leads_found", "3 found", count=3, at="2026-12-17T10:00:00Z")
+    (tmp_path / "activity_app.jsonl").write_text(json.dumps({"at": "2026-12-17T09:00:00Z",
+                                                             "kind": "agent_created", "title": "Created"}) + "\n")
+    assert [r["kind"] for r in agentspec._activity_rows(tmp_path)] == ["agent_created", "leads_found"]
+    agentspec.activity(tmp_path, "suggestion", "x")
+    assert len((tmp_path / "activity_app.jsonl").read_text().splitlines()) == 1   # never written by the engine
