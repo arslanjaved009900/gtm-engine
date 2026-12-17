@@ -81,9 +81,11 @@ def preflight(*, caps: Caps, requested_limit: int, ceiling: int, sender_emails: 
             d.reasons.append(f"{email}: not found in the Instantly workspace")
         elif not acct.active:
             d.reasons.append(f"{email}: inbox is not active")
-        elif acct.warmup_score is None or acct.warmup_score < caps.min_warmup_score:
+        elif acct.warmup_score is not None and acct.warmup_score < caps.min_warmup_score:
             d.reasons.append(f"{email}: warmup score {acct.warmup_score} < {caps.min_warmup_score}")
         else:
+            if acct.warmup_score is None:              # unknown yet: the sender ramps it up slowly
+                d.reasons.append(f"{email}: no warmup score yet, sending starts small and ramps up")
             d.senders.append(email)
     if sender_emails and not d.senders:
         d.escalate("block", "no healthy sender inbox")

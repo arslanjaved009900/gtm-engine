@@ -10,7 +10,16 @@ MAILBOXES_<CLIENT> (or MAILBOXES), a JSON list, kept with the other keys, never 
       "daily_limit": 25, "warmup_score": 92}]
 
 `username` defaults to the email. `warmup_score` comes from the warmup partner; the Guardian's
-preflight still refuses inboxes under 85. Sending happens in `tick()`, which the send worker runs
+preflight still refuses inboxes under 85.
+
+Google Workspace and Microsoft 365 mailboxes connected with OAuth carry `"auth": "google_oauth"` or
+`"auth": "microsoft_oauth"` and a `refresh_token` instead of a password; the server names default to the
+provider's (smtp.gmail.com / imap.gmail.com, smtp.office365.com / outlook.office365.com). The engine turns the
+refresh token into a short-lived access token with the platform's OAuth app (GOOGLE_CALENDAR_CLIENT_ID/SECRET,
+MS_CALENDAR_CLIENT_ID/SECRET/TENANT), keeps it in memory until it expires, and signs in with XOAUTH2. A refused
+refresh token counts as a sign-in failure for mailbox health. Mailboxes bought through Layveo Mailboxes
+(`"source": "layveo"`, `inboxkit_uid`) are password mailboxes; their warmup score comes from InboxKit
+(gtm/inboxkit.py). Sending happens in `tick()`, which the send worker runs
 every minute (`gtm send-worker <client>`): one email per inbox per 9-15 minutes, inside the
 campaign's window and days, within the campaign's and each inbox's daily limit.
 
@@ -45,6 +54,8 @@ import logging
 import random
 import re
 import smtplib
+import threading
+import time as _time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
@@ -76,16 +87,42 @@ AUTH_FAILURES_TO_SUSPEND = 3     # sign-in failures in a row before a mailbox is
 RETRY_SUSPENDED_HOURS = 24       # a suspended mailbox is tried again once a day (its password may be fixed)
 MIN_HEALTHY = 2                  # fewer healthy mailboxes than this: tell a person
 MIN_SPARE_SHARE = 0.10           # spare daily capacity under 10%: tell a person
+PROVIDER_NOT_SENDING = {"inactive", "suspended", "failed", "renewal_failed", "scheduled_for_cancellation",
+                        "cancelled", "archived", "deleted"}     # Layveo Mailboxes (InboxKit) states
+# A mailbox with no warmup score yet (Google / Microsoft sign-in, newly bought mailboxes) is not refused: it
+# starts at RAMP_START emails a day and adds RAMP_STEP every RAMP_DAYS from its first send, up to its limit.
+RAMP_START, RAMP_STEP, RAMP_DAYS = 5, 5, 3
+
+
+def ramp_limit(box: "Mailbox", state: dict, at: datetime) -> int:
+    """Today's daily limit for a mailbox: its own limit, or the ramp while its warmup score is unknown."""
+    if box.warmup_score is not None:
+        return box.daily_limit
+    first = state.get("first_send_at")
+    days = (at - datetime.fromisoformat(first)).days if first else 0
+    return min(box.daily_limit, RAMP_START + RAMP_STEP * max(0, days // RAMP_DAYS))
+
+
+# A campaign whose payload has "driven": true is run step by step by an outreach tree (gtm/sequence.py):
+# a lead waits (next_at = HELD) until send_step() makes one email due, and waits again after it is sent.
+HELD = "9999-12-31T00:00:00+00:00"
 AUTH_ERROR = re.compile(r"authenticat|AUTHENTICATIONFAILED|invalid credentials|username and password|"
                         r"login failed|\b535\b|\b534\b", re.I)
+
+
+OAUTH_PRESETS = {           # auth -> (smtp_host, smtp_port, imap_host, imap_port)
+    "google_oauth": ("smtp.gmail.com", 587, "imap.gmail.com", 993),
+    "microsoft_oauth": ("smtp.office365.com", 587, "outlook.office365.com", 993),
+}
+AUTH_KINDS = ("password", *OAUTH_PRESETS)
 
 
 @dataclass
 class Mailbox:
     email: str
-    password: str
-    smtp_host: str
-    imap_host: str
+    password: str = ""
+    smtp_host: str = ""
+    imap_host: str = ""
     name: str = ""
     username: str = ""
     smtp_port: int = 587
@@ -93,6 +130,10 @@ class Mailbox:
     daily_limit: int = 25
     warmup_score: int | None = None
     active: bool = True
+    auth: str = "password"            # "password" | "google_oauth" | "microsoft_oauth"
+    refresh_token: str = ""           # OAuth mailboxes only; a secret, never logged
+    source: str = ""                  # "manual" | "google" | "microsoft" | "layveo" (bought via InboxKit)
+    inboxkit_uid: str = ""
 
     @property
     def login(self) -> str:
@@ -102,44 +143,211 @@ class Mailbox:
     def first_name(self) -> str:
         return (self.name or "").split(" ")[0]
 
+    @property
+    def oauth(self) -> bool:
+        return self.auth in OAUTH_PRESETS
+
+    def __repr__(self) -> str:                # no password or token in logs or tracebacks
+        return f"Mailbox({self.email!r}, auth={self.auth!r})"
+
 
 def mailboxes_from_json(text: str) -> list[Mailbox]:
     fields = set(Mailbox.__dataclass_fields__)
     out = []
     for item in json.loads(text or "[]"):
-        item = {k: v for k, v in item.items() if k in fields}
+        item = {k: v for k, v in item.items() if k in fields and v is not None}
         item["email"] = item["email"].lower()
+        auth = str(item.get("auth") or "password").lower()
+        if auth not in AUTH_KINDS:
+            raise ValueError(f"{item['email']}: unknown auth {auth!r} (password, google_oauth, microsoft_oauth)")
+        item["auth"] = auth
+        if auth in OAUTH_PRESETS:
+            smtp_host, smtp_port, imap_host, imap_port = OAUTH_PRESETS[auth]
+            item.setdefault("smtp_host", smtp_host)
+            item.setdefault("smtp_port", smtp_port)
+            item.setdefault("imap_host", imap_host)
+            item.setdefault("imap_port", imap_port)
         out.append(Mailbox(**item))
     return out
+
+
+# --------------------------------------------------------------------------- OAuth (XOAUTH2)
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+MS_TOKEN_URL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+MS_MAIL_SCOPE = "offline_access https://outlook.office.com/SMTP.Send https://outlook.office.com/IMAP.AccessAsUser.All"
+TOKEN_EARLY_SECONDS = 120        # refresh this long before the access token expires
+
+
+class OAuthError(Exception):
+    """The provider refused the refresh token (revoked, expired, wrong app): a sign-in failure the mailbox's
+    owner fixes by connecting the mailbox again. Counts towards suspending the mailbox."""
+
+
+class OAuthUnavailable(Exception):
+    """The token endpoint could not be reached or the OAuth app is not configured: not the mailbox's fault,
+    so it never suspends a mailbox."""
+
+
+def _http_post_form(url: str, data: dict) -> tuple[int, dict]:
+    import httpx2 as httpx
+    r = httpx.post(url, data=data, timeout=30)
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        body = {}
+    return r.status_code, body if isinstance(body, dict) else {}
+
+
+class TokenCache:
+    """Access tokens for OAuth mailboxes, refreshed from their refresh tokens and kept in memory (never on
+    disk) until shortly before they expire. Thread-safe; one per process is enough (`TOKENS`)."""
+
+    def __init__(self, post: Callable[[str, dict], tuple[int, dict]] | None = None,
+                 clock: Callable[[], float] = _time.time, env: dict | None = None):
+        self.post = post or _http_post_form
+        self.clock = clock
+        self.env = env
+        self._cache: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+
+    def _env(self, name: str) -> str:
+        return ((self.env if self.env is not None else os.environ).get(name) or "").strip()
+
+    @staticmethod
+    def _key(box: Mailbox) -> str:
+        return f"{box.auth}:{box.email}:{hashlib.sha256(box.refresh_token.encode()).hexdigest()}"
+
+    def request(self, box: Mailbox) -> tuple[str, dict]:
+        """(token URL, form) for this mailbox's provider. Raises OAuthUnavailable when the app is not set."""
+        if box.auth == "google_oauth":
+            cid, sec = self._env("GOOGLE_CALENDAR_CLIENT_ID"), self._env("GOOGLE_CALENDAR_CLIENT_SECRET")
+            if not cid or not sec:
+                raise OAuthUnavailable("the Google OAuth app is not set up (GOOGLE_CALENDAR_CLIENT_ID and "
+                                       "GOOGLE_CALENDAR_CLIENT_SECRET)")
+            return GOOGLE_TOKEN_URL, {"client_id": cid, "client_secret": sec, "grant_type": "refresh_token",
+                                      "refresh_token": box.refresh_token}
+        cid, sec = self._env("MS_CALENDAR_CLIENT_ID"), self._env("MS_CALENDAR_CLIENT_SECRET")
+        if not cid or not sec:
+            raise OAuthUnavailable("the Microsoft OAuth app is not set up (MS_CALENDAR_CLIENT_ID and "
+                                   "MS_CALENDAR_CLIENT_SECRET)")
+        tenant = self._env("MS_CALENDAR_TENANT") or "common"
+        return MS_TOKEN_URL.format(tenant=urllib.parse.quote(tenant, safe="")), {
+            "client_id": cid, "client_secret": sec, "grant_type": "refresh_token",
+            "refresh_token": box.refresh_token, "scope": MS_MAIL_SCOPE}
+
+    def token(self, box: Mailbox) -> str:
+        if not box.oauth:
+            raise ValueError(f"{box.email} signs in with a password, not OAuth")
+        if not box.refresh_token:
+            raise OAuthError(f"{box.email}: OAuth sign-in failed: no refresh token saved; connect the mailbox again")
+        key = self._key(box)
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit and hit[1] > self.clock():
+                return hit[0]
+        url, form = self.request(box)
+        try:
+            status, body = self.post(url, form)
+        except Exception as exc:  # noqa: BLE001 - network trouble is not the mailbox's fault
+            raise OAuthUnavailable(f"{box.email}: token endpoint unreachable ({type(exc).__name__})") from None
+        if status >= 500 or status == 429:
+            raise OAuthUnavailable(f"{box.email}: token endpoint answered {status}")
+        token = body.get("access_token") if status < 300 else None
+        if not token:
+            code = str(body.get("error") or status)[:60]
+            raise OAuthError(f"{box.email}: OAuth sign-in failed ({code}): connect the mailbox again")
+        try:
+            ttl = float(body.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            ttl = 3600.0
+        with self._lock:
+            self._cache[key] = (str(token), self.clock() + max(60.0, ttl - TOKEN_EARLY_SECONDS))
+        return str(token)
+
+    def forget(self, box: Mailbox) -> None:
+        with self._lock:
+            self._cache.pop(self._key(box), None)
+
+
+TOKENS = TokenCache()
+
+
+def xoauth2(user: str, token: str) -> str:
+    """The SASL XOAUTH2 initial response (before base64)."""
+    return f"user={user}\x01auth=Bearer {token}\x01\x01"
+
+
+def smtp_sign_in(server: smtplib.SMTP, box: Mailbox, tokens: TokenCache | None = None) -> None:
+    """Password login, or AUTH XOAUTH2 for OAuth mailboxes. Call after STARTTLS."""
+    if not box.oauth:
+        server.login(box.login, box.password)
+        return
+    tokens = tokens or TOKENS
+    auth = xoauth2(box.login, tokens.token(box))
+    server.ehlo_or_helo_if_needed()
+    try:
+        # A refused token gets a 334 challenge with the error; answering it with an empty line ends the
+        # exchange with 535, which smtplib raises as SMTPAuthenticationError.
+        server.auth("XOAUTH2", lambda challenge=None: auth if challenge is None else "")
+    except smtplib.SMTPAuthenticationError:
+        tokens.forget(box)
+        raise
+
+
+def imap_sign_in(conn: imaplib.IMAP4, box: Mailbox, tokens: TokenCache | None = None) -> None:
+    """Password login, or AUTHENTICATE XOAUTH2 for OAuth mailboxes."""
+    if not box.oauth:
+        conn.login(box.login, box.password)
+        return
+    tokens = tokens or TOKENS
+    auth = xoauth2(box.login, tokens.token(box)).encode()
+    try:
+        conn.authenticate("XOAUTH2", lambda _challenge: auth)
+    except imaplib.IMAP4.error:
+        tokens.forget(box)
+        raise
 
 
 # --------------------------------------------------------------------------- transports
 class SmtpTransport:
     """Sends one message through the mailbox's own SMTP server (STARTTLS on 587, TLS on 465)."""
 
+    def __init__(self, tokens: TokenCache | None = None):
+        self.tokens = tokens
+
     def send(self, box: Mailbox, msg: EmailMessage) -> None:
         if box.smtp_port == 465:
             server: smtplib.SMTP = smtplib.SMTP_SSL(box.smtp_host, box.smtp_port, timeout=60)
         else:
             server = smtplib.SMTP(box.smtp_host, box.smtp_port, timeout=60)
+            server.ehlo()
             server.starttls()
+            server.ehlo()
         try:
-            server.login(box.login, box.password)
-            server.send_message(msg)
+            smtp_sign_in(server, box, self.tokens)
+            if msg is not None:
+                server.send_message(msg)
         finally:
             try:
                 server.quit()
             except Exception:  # noqa: BLE001
                 pass
 
+    def check(self, box: Mailbox) -> None:
+        """Sign in and out without sending anything (`gtm senders-check`)."""
+        self.send(box, None)  # type: ignore[arg-type]
+
 
 class ImapTransport:
     """New messages in the inbox since the last UID seen."""
 
+    def __init__(self, tokens: TokenCache | None = None):
+        self.tokens = tokens
+
     def fetch_since(self, box: Mailbox, last_uid: int) -> tuple[list[tuple[int, bytes]], int]:
         conn = imaplib.IMAP4_SSL(box.imap_host, box.imap_port)
         try:
-            conn.login(box.login, box.password)
+            imap_sign_in(conn, box, self.tokens)
             conn.select("INBOX", readonly=True)
             if last_uid <= 0:                     # first look: start from now, do not import history
                 typ, data = conn.uid("search", None, "ALL")
@@ -160,16 +368,31 @@ class ImapTransport:
                 pass
 
 
+def imap_check(box: Mailbox, tokens: TokenCache | None = None) -> None:
+    """Sign in to the mailbox's IMAP server and out again (`gtm senders-check`)."""
+    conn = imaplib.IMAP4_SSL(box.imap_host, box.imap_port)
+    try:
+        imap_sign_in(conn, box, tokens)
+    finally:
+        try:
+            conn.logout()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 SPAM_FOLDERS = ("[Gmail]/Spam", "Junk Email", "Junk", "Spam", "INBOX.Spam", "INBOX.Junk")
 
 
 class SeedImap:
     """Finds a placement-test email in a seed inbox: 'inbox', 'spam', or None when it has not arrived."""
 
+    def __init__(self, tokens: TokenCache | None = None):
+        self.tokens = tokens
+
     def locate(self, seed: Mailbox, token: str) -> str | None:
         conn = imaplib.IMAP4_SSL(seed.imap_host, seed.imap_port)
         try:
-            conn.login(seed.login, seed.password)
+            imap_sign_in(conn, seed, self.tokens)
             for folder, where in (("INBOX", "inbox"), *((f, "spam") for f in SPAM_FOLDERS)):
                 typ, _ = conn.select(f'"{folder}"', readonly=True)
                 if typ != "OK":
@@ -290,7 +513,9 @@ def parse_return_date(text: str, today) -> "datetime.date | None":
 
 def is_auth_error(exc: BaseException) -> bool:
     """A sign-in failure (wrong password, app password revoked), as opposed to a server that is down."""
-    return isinstance(exc, smtplib.SMTPAuthenticationError) or bool(AUTH_ERROR.search(str(exc)))
+    if isinstance(exc, OAuthUnavailable):
+        return False
+    return isinstance(exc, (smtplib.SMTPAuthenticationError, OAuthError)) or bool(AUTH_ERROR.search(str(exc)))
 
 
 def body_text(msg: email.message.Message) -> str:
@@ -395,9 +620,12 @@ class NativeSender:
     # ----- Instantly-compatible surface ----------------------------------------
     def list_accounts(self) -> list[SenderAccount]:
         state = self._boxstate()
+        # A warmup score synced from the warmup partner (gtm/inboxkit.py) wins over the one saved with the key.
         return [SenderAccount(email=b.email, active=b.active and state.get(b.email, {}).get("status") != "suspended",
-                              warmup_score=b.warmup_score, daily_limit=b.daily_limit,
-                              raw={"provider": "native", "status": state.get(b.email, {}).get("status", "active")})
+                              warmup_score=state.get(b.email, {}).get("warmup_score", b.warmup_score),
+                              daily_limit=b.daily_limit,
+                              raw={"provider": "native", "status": state.get(b.email, {}).get("status", "active"),
+                                   "auth": b.auth, **({"source": b.source} if b.source else {})})
                 for b in self.boxes.values()]
 
     def verify(self, address: str):
@@ -431,7 +659,8 @@ class NativeSender:
                 n_variants = len(c["payload"]["sequences"][0]["steps"][0]["variants"])
                 box = min(healthy, key=lambda e: (load.get(e, 0), healthy.index(e)))   # balanced
                 load[box] = load.get(box, 0) + 1
-                c["leads"][addr] = {"lead": lead, "step": 0, "next_at": self.clock().isoformat(),
+                c["leads"][addr] = {"lead": lead, "step": 0,
+                                    "next_at": HELD if c["payload"].get("driven") else self.clock().isoformat(),
                                     "mailbox": box,
                                     "variant": _variant_for(addr, n_variants), "message_ids": [],
                                     "status": "active", "subject": ""}
@@ -541,6 +770,26 @@ class NativeSender:
                 self._store(c)
             return True
 
+    def send_step(self, campaign_id: str, lead: dict, step: int) -> bool:
+        """Outreach trees: make email `step` (1-based) of the campaign due now for this lead, adding the lead
+        first when needed. It goes out on the next tick, within every mailbox limit and the sending window.
+        False when the lead cannot get it (blocked, in another campaign, finished, replied or bounced)."""
+        with self._locked():
+            addr = (lead.get("email") or "").lower()
+            if addr not in self._load(campaign_id)["leads"]:
+                self.add_leads(campaign_id, [lead])
+            c = self._load(campaign_id)
+            entry = c["leads"].get(addr)
+            steps = c["payload"]["sequences"][0]["steps"]
+            if entry is None or entry["status"] != "active" or not 1 <= step <= len(steps):
+                return False
+            entry["step"] = step - 1
+            away = entry.get("paused_until")              # an out-of-office lead keeps its return date
+            entry["next_at"] = max(self.clock(), datetime.fromisoformat(away)).isoformat() if away \
+                else self.clock().isoformat()
+            self._store(c)
+            return True
+
     # ----- mailbox health ---------------------------------------------------------
     @staticmethod
     def _healthy(state: dict, address: str) -> bool:
@@ -619,8 +868,9 @@ class NativeSender:
         s = state.setdefault(box.email, {})
         s["auth_failures"] = int(s.get("auth_failures", 0)) + 1
         if s["auth_failures"] >= AUTH_FAILURES_TO_SUSPEND and s.get("status") != "suspended":
-            self._set_status(state, box.email, "suspended",
-                             f"sign-in failed {s['auth_failures']} times: check the mailbox password")
+            fix = {"google_oauth": "connect the Google mailbox again",
+                   "microsoft_oauth": "connect the Microsoft mailbox again"}.get(box.auth, "check the mailbox password")
+            self._set_status(state, box.email, "suspended", f"sign-in failed {s['auth_failures']} times: {fix}")
 
     def _rebalance(self, state: dict) -> int:
         """Move leads off mailboxes that cannot send: all pending leads of a suspended one, and the leads of a
@@ -669,6 +919,9 @@ class NativeSender:
         for e, v in boxes.items():
             if v["status"] == "suspended":
                 warnings.append(f"{e} is suspended ({v['reason']})")
+            provider = state.get(e, {}).get("provider_status", "")
+            if provider in PROVIDER_NOT_SENDING:
+                warnings.append(f"{e}: the mailbox provider reports it {provider.replace('_', ' ')}")
         return {"healthy": len(healthy), "total": len(boxes), "capacity": capacity, "need": need,
                 "boxes": boxes, "warnings": warnings}
 
@@ -802,8 +1055,9 @@ class NativeSender:
                     continue
                 s = state.setdefault(box.email, {})
                 s.setdefault("sends", [])
-                cap = min(box.daily_limit, per_box_cap) if per_box_cap else box.daily_limit
-                if len(s["sends"]) >= box.daily_limit or \
+                box_limit = ramp_limit(box, s, t)
+                cap = min(box_limit, per_box_cap) if per_box_cap else box_limit
+                if len(s["sends"]) >= box_limit or \
                         sum(1 for x in s["sends"] if x[1] == c["id"]) >= cap:
                     continue
                 if s.get("next_ok_at") and datetime.fromisoformat(s["next_ok_at"]) > t:
@@ -837,10 +1091,12 @@ class NativeSender:
                 entry["step"] += 1
                 delay_days = int(step.get("delay") or 0)
                 if entry["step"] < len(steps):
-                    entry["next_at"] = (t + timedelta(days=max(1, delay_days))).isoformat()
+                    entry["next_at"] = HELD if c["payload"].get("driven") else \
+                        (t + timedelta(days=max(1, delay_days))).isoformat()
                 else:
                     entry["status"] = "completed"
                 s["sends"].append([t.isoformat(), c["id"]])
+                s.setdefault("first_send_at", t.isoformat())
                 sent_today += 1
                 gap = EMAIL_GAP_MIN + self.rng.uniform(0, RANDOM_WAIT_MAX)
                 s["next_ok_at"] = (t + timedelta(minutes=gap)).isoformat()

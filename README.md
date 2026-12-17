@@ -194,7 +194,7 @@ When a lead is interested, the Reply Handler offers three free times from the cl
 
 4. Check what the agent would offer: `gtm calendar-check northwind --lead-tz Europe/London` (with the keys in your environment).
 
-The job log masks every key whose name contains `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD` or `MAILBOXES`, and each password inside `MAILBOXES`, `MAILBOXES_<CLIENT>` and `SEED_MAILBOXES`.
+The job log masks every key whose name contains `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD` or `MAILBOXES`, and each password, refresh token and access token inside `MAILBOXES`, `MAILBOXES_<CLIENT>` and `SEED_MAILBOXES`.
 
 **After the booking** (`gtm/meetings.py`, every run). Each meeting keeps the thread it was agreed in (`thread` in `meetings.json`). About a day before (20-28 hours ahead) and again when it starts within 4 hours, the lead gets a short reminder in that thread with the time in their own time zone and the meeting link, each once (`reminders_sent`); in draft mode the reminder waits in `replies.jsonl` as a draft (`kind: "reminder"`), and cancelled or held meetings get none. A lead who asks to move the meeting is offered real free times and, when they pick one, the calendar event is moved (`status: "rescheduled"`, `rescheduled_from` kept); a lead who calls it off gets a polite answer, the event is cancelled (`cancelled_by: "lead"`) and the deal goes back to interested. Every run also reads the next 14 days of meetings back from the calendar: deleted there means cancelled (`cancelled_by: "calendar"`), moved there means the new time is kept, and a declined invite means cancelled plus a follow-up offering new times. A calendar error never stops a run.
 
@@ -217,7 +217,19 @@ gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancell
 
 **Knowledge centre.** Put the client's own documents as `.md` or `.txt` files in `knowledge/` in the client folder: FAQ, pricing rules, security answers, integrations, case studies. For each reply the Reply Handler gets the few most relevant passages (BM25 search, no outside service) next to the business brain, and answers only from those two. A question neither covers becomes a draft for a person and is added once to `knowledge/unanswered.md`; when the client writes the answer into any file there, every later lead gets it.
 
-**Our own sender** (instead of Instantly). Set `GTM_SENDER=native` (or `GTM_SENDER_<CLIENT>=native`) and give the inboxes as JSON in `MAILBOXES` (or `MAILBOXES_<CLIENT>`):
+**Sending engines.** Each client picks one with `GTM_SENDER_<CLIENT>` (or a shared `GTM_SENDER`); the app's Settings → Integrations → Sending engine writes it:
+
+| `GTM_SENDER` | In the app | Needs | What runs where |
+|---|---|---|---|
+| `native` | Layveo (built-in) | `MAILBOXES_<CLIENT>` | Our own SMTP/IMAP sender below: sequences, replies, bounces, mailbox health, placement tests |
+| `instantly` (default) | Instantly | `INSTANTLY_API_KEY_<CLIENT>` | The campaign runs in the client's Instantly workspace (`gtm/providers/instantly.py`) |
+| `smartlead` | Smartlead | `SMARTLEAD_API_KEY_<CLIENT>` (or `SMARTLEAD_API_KEY`) | The campaign runs in the client's Smartlead account (`gtm/providers/smartlead.py`) |
+
+All three have the same surface, so the Operator, Guardian, Reply Handler and Analyst work the same way. Email verification still uses Instantly (or Treg) whatever the engine. Check a client's set-up with `gtm senders-check northwind`: it names the engine, tries the key (one read call) or signs every mailbox in to SMTP and IMAP and out again, and prints no secret. `gtm check-keys` also tests `SMARTLEAD_API_KEY*` and `INBOXKIT_API_KEY`.
+
+**Smartlead.** The adapter translates Instantly's campaign shape: sequences (Instantly's delay *after* a step becomes Smartlead's delay *before* the next), the sending window and days, the gap between emails, no open or click tracking, plain text, stop on reply, the campaign's mailboxes (matched by email), and the variables (`{{firstName}}` → `{{first_name}}`, `{{sendingAccountFirstName}}` → `{{sender_first_name}}`, uploaded with each lead). Replies are read from the campaign's statistics and each replying lead's message history and answered in the same thread; interest goes to Smartlead's lead categories; unsubscribes go to its global block list; an out-of-office lead is paused and resumed after the return date. Where Smartlead has no equivalent: the campaign's daily total becomes a cap on *new leads* a day (daily total ÷ number of steps), there is no random extra wait and no unsubscribe-header setting, and spam complaints are not reported (counted as 0). The key is sent as Smartlead's `api_key` query parameter and is scrubbed from errors and HTTP logs. The paths follow Smartlead's API reference but were not tried against the live API from the build sandbox: run `gtm senders-check` with a real key before a pilot.
+
+**Our own sender** ("Layveo built-in", instead of Instantly). Set `GTM_SENDER=native` (or `GTM_SENDER_<CLIENT>=native`) and give the inboxes as JSON in `MAILBOXES` (or `MAILBOXES_<CLIENT>`):
 
 ```json
 [{"email": "dana@getnorthwind.com", "name": "Dana Reyes", "password": "...",
@@ -227,7 +239,19 @@ gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancell
 
 It sends over SMTP and reads replies, bounces and out-of-office mail over IMAP. It keeps the campaign's days and hours in the lead's time zone, the campaign total and each inbox's daily limit, 9 to 15 minutes between emails from one inbox, and one campaign per person. Follow-ups go in the same thread; a reply stops the sequence. `GTM_UNSUBSCRIBE_URL` adds a one-click unsubscribe link (otherwise a mailto), signed with `GTM_UNSUBSCRIBE_SECRET`. Daily limits count the last 24 hours, and the worker and the autopilot take a file lock before changing campaign state. Instantly (or Treg) is still needed to verify emails. Warmup is not included: warm inboxes with a partner first.
 
-**Mailbox health.** Each mailbox has a `status` in `native/mailboxes.json`: `active`; `resting` for 72 hours when its own bounce rate reaches the Guardian's halve threshold (2%, judged after 50 sends) or a placement test finds it in spam; `suspended` after 3 sign-in failures in a row (fix the password; it is tried again once a day). Leads waiting for their first email move from a resting mailbox to the others; every pending lead moves off a suspended one. New leads go to the active mailbox with the fewest leads waiting. The autopilot tells a person when fewer than 2 mailboxes are healthy or there is less than 10% spare sending capacity.
+**Google Workspace and Microsoft 365 mailboxes (OAuth).** Mailboxes connected with Google or Microsoft sign-in in the app have no password:
+
+```json
+[{"email": "dana@getnorthwind.com", "name": "Dana Reyes", "auth": "google_oauth", "refresh_token": "...",
+  "daily_limit": 25, "source": "google"},
+ {"email": "sam@getnorthwind.com", "auth": "microsoft_oauth", "refresh_token": "...", "source": "microsoft"}]
+```
+
+The servers default to `smtp.gmail.com:587` / `imap.gmail.com:993` and `smtp.office365.com:587` / `outlook.office365.com:993`. The engine exchanges the refresh token for an access token with the platform's OAuth apps (`GOOGLE_CALENDAR_CLIENT_ID`/`_SECRET`; `MS_CALENDAR_CLIENT_ID`/`_SECRET`/`_TENANT`, tenant `common` when unset, scopes `SMTP.Send` and `IMAP.AccessAsUser.All`), keeps it in memory only until shortly before it expires, and signs in with XOAUTH2 (SMTP `AUTH XOAUTH2`, IMAP `AUTHENTICATE XOAUTH2`). A refused refresh token counts as a sign-in failure, so three in a row suspend the mailbox ("connect the Google mailbox again"); an unreachable token endpoint or a missing OAuth app does not. Seed inboxes may use OAuth too. A Microsoft refresh token the provider rotates is not written back: the stored one keeps working until it expires unused.
+
+**Layveo Mailboxes (bought through InboxKit).** Mailboxes the client buys in the app arrive in `MAILBOXES_<CLIENT>` as password mailboxes with `"source": "layveo"` and their `inboxkit_uid`, and send like any other. With the platform's `INBOXKIT_API_KEY` and the client's InboxKit workspace in `inboxkit.json` (`{"workspace_uid": ...}`, written by the app), the autopilot's mailbox step (`gtm/inboxkit.py`) reads each one's warmup health score and status from InboxKit at most every 6 hours: the score becomes the mailbox's `warmup_score` in `native/mailboxes.json` (which the Guardian's 85 minimum reads), and a mailbox InboxKit reports suspended, failed, cancelled or deleted is flagged for a person. It only reads, and an InboxKit outage never stops a run.
+
+**Mailbox health.** Each mailbox has a `status` in `native/mailboxes.json`: `active`; `resting` for 72 hours when its own bounce rate reaches the Guardian's halve threshold (2%, judged after 50 sends) or a placement test finds it in spam; `suspended` after 3 sign-in failures in a row (fix the password or reconnect the Google/Microsoft mailbox; it is tried again once a day). Leads waiting for their first email move from a resting mailbox to the others; every pending lead moves off a suspended one. New leads go to the active mailbox with the fewest leads waiting. The autopilot tells a person when fewer than 2 mailboxes are healthy or there is less than 10% spare sending capacity.
 
 **Inbox placement tests.** Save seed inboxes you control (at Gmail, Outlook and others) as `SEED_MAILBOXES`, a JSON list in the same shape as `MAILBOXES`. `gtm placement-test northwind` sends one short, neutral email from each mailbox to every seed with a unique token in the subject; run it again after about 10 minutes (or use `--wait 10`) to look for each one in the inbox and the spam folder (`[Gmail]/Spam`, `Junk Email`, `Junk`, `Spam`). Results go to `native/placement.json`; a mailbox that lands in spam rests. The autopilot runs a test every week and before a campaign's first launch; with no seeds it warns and sending goes ahead.
 

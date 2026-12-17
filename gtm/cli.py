@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import shutil
 import sys
 from pathlib import Path
 
@@ -273,7 +272,8 @@ def cmd_doctor(args, settings: Settings) -> None:
         sys.exit("Fix the failures above (keys, or a path in gtm/providers/*.py ENDPOINTS) before building lists.")
 
 
-KEY_SERVICES = ("ANTHROPIC_API_KEY", "APOLLO_API_KEY", "INSTANTLY_API_KEY", "TREG_API_KEY")
+KEY_SERVICES = ("ANTHROPIC_API_KEY", "APOLLO_API_KEY", "INSTANTLY_API_KEY", "TREG_API_KEY", "SMARTLEAD_API_KEY",
+                "INBOXKIT_API_KEY")
 
 
 def _check_key(name: str, value: str) -> str:
@@ -298,6 +298,13 @@ def _check_key(name: str, value: str) -> str:
         accts = instantly.Instantly(value).list_accounts()
         active = sum(a.active for a in accts)
         return f"{len(accts)} sending inboxes ({active} active)"
+    if name.startswith("SMARTLEAD_API_KEY"):
+        from gtm.providers.smartlead import Smartlead
+        return Smartlead(value).check()
+    if name.startswith("INBOXKIT_API_KEY"):
+        from gtm.inboxkit import InboxKit
+        data = InboxKit(value, "").api.request("GET", "/v1/api/account")
+        return "key accepted" + (f" (team {data['team']})" if isinstance(data, dict) and data.get("team") else "")
     if name.startswith("TREG_API_KEY"):
         from gtm.providers import treg
         a = treg.TregClient(value, retries=0).call(
@@ -338,6 +345,16 @@ def cmd_check_keys(args, settings: Settings) -> None:
         call("report", checks=checks)
         print("Results sent to the GTM Engine page.")
     if not all(c["ok"] for c in checks):
+        sys.exit(1)
+
+
+def cmd_senders_check(args, settings: Settings) -> None:
+    """Which sending engine a client uses and whether it works (keys, mailbox sign-ins); prints no secret."""
+    from gtm import senders
+    rows = senders.check(args.client, settings)
+    for r in rows:
+        print(f"{'OK  ' if r['ok'] else 'FAIL'}  {r['name']}: {r['detail']}")
+    if not all(r["ok"] for r in rows):
         sys.exit(1)
 
 
@@ -653,6 +670,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check-keys", help="Test every API key in the environment (free, read-only).")
     s.add_argument("--report", action="store_true", help="Send results to the GTM Engine page.")
     s.set_defaults(func=cmd_check_keys)
+
+    s = sub.add_parser("senders-check", help="The client's sending engine and whether it works (no secrets shown).")
+    s.add_argument("client"); s.set_defaults(func=cmd_senders_check)
 
     s = sub.add_parser("treg", help="Treg spend and the average cost per 1,000 leads.")
     s.set_defaults(func=cmd_treg)

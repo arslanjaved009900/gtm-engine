@@ -1,4 +1,5 @@
-"""Unipile API v2 client (LinkedIn): accounts, profiles, relation requests, relations, chats, messages.
+"""Unipile API v2 client (LinkedIn): accounts, profiles, relation requests, relations, chats, messages,
+profile visits, follows and post reactions.
 
 One Unipile application serves every client. Base URL https://api.unipile.com/v2, header X-API-KEY
 (UNIPILE_API_KEY, read like every other key: a per-client value wins over the shared one). The key is
@@ -190,6 +191,30 @@ class Unipile:
                 "public_identifier": str(profile.get("public_identifier") or ""),
                 "network_distance": str(distance).upper(),
                 "pending": str(spec.get("relation_request_status") or "").upper() == "PENDING"}
+
+    @staticmethod
+    def visit_token(profile: dict) -> str:
+        """The token that reports a profile visit (when LinkedIn gives one)."""
+        spec = profile.get("specifics") or {}
+        return str(profile.get("notify_visit_token") or spec.get("notify_visit_token") or "")
+
+    def visit_profile(self, account_id: str, token: str) -> dict:
+        """Tell LinkedIn the account viewed the profile (the profile's notify_visit_token)."""
+        return self._request("POST", f"/{self._id(account_id)}/users/visit-profile", params={"token": token})
+
+    def follow(self, account_id: str, user_id: str) -> dict:
+        """Follow a member (fails when the account already follows them)."""
+        return self._request("POST", f"/{self._id(account_id)}/users/me/follow/{self._id(user_id)}")
+
+    def latest_post(self, account_id: str, user_id: str) -> dict | None:
+        """The member's newest post or share, or None."""
+        posts = _data(self._request("GET", f"/{self._id(account_id)}/users/{self._id(user_id)}/posts",
+                                    params={"limit": 1}))
+        return posts[0] if posts else None
+
+    def react(self, account_id: str, post_id: str, reaction: str = "linkedin_like") -> dict:
+        return self._request("POST", f"/{self._id(account_id)}/posts/{self._id(post_id)}/reactions",
+                             json_body={"reaction": reaction})
 
     def invite(self, account_id: str, user_id: str, note: str = "") -> dict:
         body: dict = {"user_id": user_id}

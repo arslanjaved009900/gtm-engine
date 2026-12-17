@@ -52,4 +52,4 @@ Return at most the number of campaigns you are asked for, best first (it is usua
 
 ## Channels
 
-`channels` is `email` unless `linkedin_accounts` says the client has a connected LinkedIn account. Then you may choose `email+linkedin` for a campaign whose persona is active on LinkedIn (founders, sales and marketing leaders, recruiters); keep `email` for personas who rarely use it. Without `linkedin_accounts`, always `email`.
+`channels` must be one of `channels_available.allowed`: only plan what the client has connected. With LinkedIn and email both connected, choose `email+linkedin` for a persona active on LinkedIn (founders, sales and marketing leaders, recruiters), `linkedin` for one who lives on LinkedIn and rarely answers cold email, and `email` for personas who rarely use LinkedIn. With only LinkedIn connected, every campaign is `linkedin`; with only email, every campaign is `email`.

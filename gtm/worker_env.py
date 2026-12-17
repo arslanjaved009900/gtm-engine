@@ -20,6 +20,7 @@ AUDIENCE = "gtm-engine-worker"
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,80}$")
 # Values never shown in a job log: API keys, OAuth client secrets and refresh tokens, passwords, mailboxes.
 SECRET_NAME = re.compile(r"API_KEY|SECRET|TOKEN|PASSWORD|MAILBOXES")
+MAILBOX_SECRETS = ("password", "refresh_token", "access_token", "client_secret")   # fields inside a mailboxes list
 
 
 def _oidc_token() -> str:
@@ -64,8 +65,8 @@ def _one_line(name: str, value: str) -> str:
 
 
 def masks(values: dict[str, str]) -> list[str]:
-    """Every value to hide in the job log: whole secret values, and each password inside a mailboxes list
-    (MAILBOXES, MAILBOXES_<CLIENT>, SEED_MAILBOXES)."""
+    """Every value to hide in the job log: whole secret values, and each password, refresh token or access
+    token inside a mailboxes list (MAILBOXES, MAILBOXES_<CLIENT>, SEED_MAILBOXES)."""
     import json
     out = []
     for name, value in values.items():
@@ -74,7 +75,8 @@ def masks(values: dict[str, str]) -> list[str]:
         out.append(value)
         if "MAILBOXES" in name:
             try:
-                out += [str(b["password"]) for b in json.loads(value) if isinstance(b, dict) and b.get("password")]
+                out += [str(b[k]) for b in json.loads(value) if isinstance(b, dict)
+                        for k in MAILBOX_SECRETS if b.get(k)]
             except (ValueError, TypeError):
                 pass
     return out

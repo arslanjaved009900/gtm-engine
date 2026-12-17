@@ -62,15 +62,15 @@ def live_campaigns(store: ClientStore) -> list[str]:
 
 
 def _default_sender(client: str, settings: Settings | None = None):
-    from gtm.providers.factory import native_sender, sender_mode
-    if sender_mode(client) == "native":
-        # The native sender's state is in the client folder: the one this run pulled, not the default.
-        sender = native_sender(client, settings or Settings())
-        if sender is None:
-            raise ValueError(f"Set MAILBOXES_{client.upper().replace('-', '_')} for the native sender.")
-        return sender
-    from gtm.providers.instantly import Instantly
-    return Instantly(secret("INSTANTLY_API_KEY", client))   # one Instantly workspace per client
+    from gtm.providers.factory import SENDER_KEYS, make_sender, sender_mode
+    # The native sender's state is in the client folder: the one this run pulled, not the default.
+    sender = make_sender(client, settings or Settings())
+    if sender is None:
+        mode = sender_mode(client)
+        if mode == "instantly":
+            secret("INSTANTLY_API_KEY", client)           # raises the usual message
+        raise ValueError(f"Set {SENDER_KEYS[mode]}_{client.upper().replace('-', '_')} for the {mode} sender.")
+    return sender
 
 
 def guard_client(client: str, call: Callable[..., dict], report: GuardReport,

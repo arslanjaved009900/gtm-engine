@@ -514,11 +514,11 @@ def test_missing_keys_and_accounts_are_reported_as_waiting(client, settings, mon
     setup_campaign(client, n=1, accounts=[])
     ap = make_ap(client, settings, None, [MON_10_NY])
     ap.linkedin()
-    assert "connect one on the LinkedIn page" in ap.report.note()
+    assert "connect one in Settings → Integrations" in ap.report.note()
     setup_campaign(client, n=1)
     ap = make_ap(client, settings, None, [MON_10_NY])
     ap.linkedin()
-    assert "UNIPILE_API_KEY" in ap.report.note()
+    assert "finish the LinkedIn set-up" in ap.report.note() and "UNIPILE_API_KEY" not in ap.report.note()
 
 
 def test_nothing_happens_without_linkedin_or_with_the_autopilot_off(client, settings):

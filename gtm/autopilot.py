@@ -456,7 +456,7 @@ class Autopilot:
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.chat, self.send_approved, self.replies, self.linkedin, self.meeting_updates,
+            for step in (self.chat, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
                          self.challengers, self.weekly_report, self.plan, self.advance_all, self.plan):
                 try:
@@ -495,7 +495,8 @@ class Autopilot:
         return out
 
     def _sender(self):
-        if "INSTANTLY_API_KEY" in self.missing or getattr(self.pipe, "providers", None) is None:
+        """The client's email sender (Layveo built-in, Instantly or Smartlead), or None when none is set up."""
+        if getattr(self.pipe, "providers", None) is None:
             return None
         return self.pipe.providers.sender
 
@@ -583,6 +584,11 @@ class Autopilot:
         """LinkedIn invitations, messages and replies through Unipile (see gtm/linkedin.py)."""
         from gtm.linkedin import run_linkedin
         run_linkedin(self)
+
+    def sequences(self) -> None:
+        """Campaigns with an outreach tree (sequence.json): each lead's next steps (see gtm/sequence.py)."""
+        from gtm.sequence import run
+        run(self)
 
     # ------------------------------------------------------------------ 1b. calendar
     def _calendar(self):
@@ -1144,7 +1150,9 @@ class Autopilot:
                              "retired": cs.retired, "verdict": cs.verdict, "stop_reason": cs.stop_reason,
                              "segment_check": cs.scout,
                              "funnel": funnel(self.store.dir / "campaigns" / n)})
-        from gtm import linkedin
+        from gtm import linkedin, sequence
+        from gtm.setup import for_autopilot
+        setup = for_autopilot(self)                # plan only the channels the client has connected
         pools = lead_pools(self.store.dir)
         source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
         said = self.state.get("chat_guidance", [])
@@ -1156,7 +1164,8 @@ class Autopilot:
                               guidance=guidance.strip(), lead_pools=pools, lead_source=source,
                               capacity={**self.capacity(), "weeks_of_sending": 6,
                                         "campaigns_running": len(active)},
-                              linkedin=linkedin.available(self.store.dir))
+                              linkedin=setup.linkedin_ready, channels=setup.channels(),
+                              setup=setup.describe())
         pool_ids = {p["pool_id"] for p in pools}
         self._archive("plans", plan)
         taken = set(self.campaigns())
@@ -1184,8 +1193,12 @@ class Autopilot:
                  "estimated_audience": pc.estimated_audience, "widen_options": pc.widen_options}, indent=2))
             self._put(slug, CampaignState(stage="planned"))
             self.state["last_planned_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            if linkedin.plan_channels(self.store.dir, slug, pc.channels):
+            channel = setup.fit(pc.channels)
+            if linkedin.plan_channels(self.store.dir, slug, channel):
                 self.report.actions.append(f"{slug}: email and LinkedIn")
+            if sequence.plan_default(self.store.dir, slug, channel, setup):
+                self.report.actions.append(f"{slug}: outreach steps set to "
+                                           f"'{sequence.TEMPLATES[sequence.DEFAULT_FOR_CHANNEL[channel]]}'")
             taken.add(slug)
             seeded = seed_from_pool(self.store.dir, from_pool, slug) if from_pool else 0
             pool_ids.discard(from_pool)            # one campaign per pool
@@ -1427,13 +1440,18 @@ class Autopilot:
         # --- emails (G2): written once enough people fit, so no copy is paid for an empty segment
         ready = counts.get("researched", 0) + counts.get("uploaded", 0) + \
             (0 if cs.stop_reason else counts.get("qualified", 0))
-        if cs.pending_copy and s.versions("sequence", name):    # a person asked for a change in the team chat
+        from gtm import sequence
+        email_copy = sequence.needs_email_copy(s.dir / "campaigns" / name)   # a LinkedIn-only tree needs no emails
+        li_copy = None if email_copy else sequence.linkedin_copy_step(self, name, cs, ready, can_grow)
+        if not email_copy and li_copy not in (sequence.READY, sequence.LATER):
+            return li_copy
+        if email_copy and cs.pending_copy and s.versions("sequence", name):    # a person asked in the team chat
             words, cs.pending_copy = cs.pending_copy, ""
             r = self.pipe.write_copy(name, feedback=f"From the team: {words}")
             cs.redos.pop("sequence", None)
             self.report.actions.append(f"{name}: emails rewritten as v{r.sequence_version} from the team chat")
             return True
-        if not s.versions("sequence", name):
+        if email_copy and not s.versions("sequence", name):
             if ready >= MIN_READY_FOR_COPY or (ready and not can_grow):
                 if not self._may("copywriter", cs):
                     return self._hold("copywriter", cs)
@@ -1444,14 +1462,14 @@ class Autopilot:
                                            f"who fit ({'passed' if r.verdict.passed else 'did not pass'} "
                                            "the critic)")
                 return True
-        elif not s.is_approved("sequence", name):
+        elif email_copy and not s.is_approved("sequence", name):
             return self._gate(name, cs, "sequence")
-        else:
+        elif email_copy or li_copy == sequence.READY:
             # Research only what the next runway_days of sending needs: research ages, and costs.
             upload_ready = counts.get("researched", 0) + (
                 self._waiting_in_instantly(name, LaunchRecord(s.dir / "campaigns" / name).load()) if rw else 0)
             room = cfg.research_accounts_per_run if rw is None else max(0, rw.target - upload_ready)
-            if counts.get("qualified") and not cs.stop_reason and room > 0:
+            if email_copy and counts.get("qualified") and not cs.stop_reason and room > 0:
                 if not self._may("researcher", cs):
                     return self._hold("researcher", cs)
                 r = self.pipe.research(name, max_accounts=min(cfg.research_accounts_per_run, room),
@@ -1463,7 +1481,7 @@ class Autopilot:
                     self._stop(name, cs, r.stopped_early)
                     return True
                 return True if r.leads else None
-            if counts.get("researched"):
+            if counts.get("researched") or (not email_copy and counts.get("qualified")):
                 return self._launch(name, cs)
         f = funnel(s.dir / "campaigns" / name)
         if not cs.stop_reason and f["scored"] >= LOW_YIELD_SCORED and f["fit"] / f["scored"] < LOW_YIELD_RATE:
@@ -1474,8 +1492,10 @@ class Autopilot:
             if self.pipe.providers is None or self.pipe.providers.source is None:
                 self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
-            if "INSTANTLY_API_KEY" in self.missing:
-                self._wait(cs, "an Instantly API key on the GTM Engine page to verify emails")
+            if self.pipe.providers.verifier is None and sequence.needs_email_copy(s.dir / "campaigns" / name) \
+                    and not any(getattr(e, "name", "") == "treg" for e in self.pipe.providers.enrichers or []):
+                self._wait(cs, "an email checker: connect Instantly, or ask the Layveo team to turn on email "
+                               "checks, so new emails can be verified before they are sent")
                 return None
             if not self._may("list_builder", cs):
                 return self._hold("list_builder", cs)
@@ -1552,12 +1572,17 @@ class Autopilot:
         told = "operator" in cs.go
         if not self._may("operator", cs):
             return self._hold("operator", cs)
+        from gtm import sequence
         from gtm.linkedin import email_enabled
-        if not email_enabled(self.store.dir / "campaigns" / name):   # LinkedIn only: gtm/linkedin.py sends
+        tree = sequence.load(self.store.dir / "campaigns" / name)    # an outreach tree runs in gtm/sequence.py
+        if tree is not None and not sequence.uses_email(tree):
+            return sequence.launch(self, name, cs)
+        if tree is None and not email_enabled(self.store.dir / "campaigns" / name):   # LinkedIn only (channels.json)
             cs.stage = "linkedin_only"
+            sequence.linkedin_only_started(self, name)
             return None
         if self._sender() is None:
-            self._wait(cs, "an Instantly API key on the GTM Engine page to launch")
+            self._wait(cs, "an email account: add one (or connect Instantly or Smartlead) in Settings → Integrations")
             return None
         if not self.pipe._brief(name).sender_emails:
             picked = self._pick_senders() if cfg.auto_pick_senders else []
@@ -1573,6 +1598,8 @@ class Autopilot:
         if rec.get("paused_reason"):               # the Guardian paused it: only a person restarts it
             self._wait(cs, "a person to check this campaign: the Guardian paused it")
             return None
+        if tree is not None:
+            return sequence.launch(self, name, cs)
         if not rec.get("campaign_id"):             # first launch, our own sender: placement test (warns only)
             from gtm.placement import before_launch
             try:
@@ -1605,9 +1632,9 @@ class Autopilot:
             return []
         min_score = self.pipe.settings.caps.min_warmup_score
         good = [a for a in self._sender().list_accounts()
-                if a.active and (a.warmup_score or 0) >= min_score and "@" in a.email
+                if a.active and (a.warmup_score is None or a.warmup_score >= min_score) and "@" in a.email
                 and match in a.email.split("@")[1] and a.email.split("@")[1] != own]
-        good.sort(key=lambda a: (-(a.warmup_score or 0), a.email))
+        good.sort(key=lambda a: (a.warmup_score is None, -(a.warmup_score or 0), a.email))
         return [a.email for a in good[:self.cfg.max_senders]]
 
     # ------------------------------------------------------------------ approvals

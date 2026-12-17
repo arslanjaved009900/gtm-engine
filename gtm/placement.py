@@ -154,10 +154,15 @@ def step(sender, seeds: list[Mailbox], *, imap=None, force_send: bool = False) -
 
 # --------------------------------------------------------------------------- in the autopilot run
 def care(ap) -> None:
-    """Our own sender only: report unhealthy mailboxes, and run the weekly placement test."""
+    """Our own sender only: warmup scores of Layveo Mailboxes (gtm/inboxkit.py), unhealthy mailboxes, and the
+    weekly placement test."""
     sender = ap._sender()
     if sender is None or not hasattr(sender, "mailbox_health"):
         return
+    from gtm import inboxkit
+    synced = inboxkit.sync(sender, ap.store.client)      # Layveo Mailboxes: warmup scores; never raises
+    if synced.get("scores"):
+        log.info("Warmup scores updated for %s mailboxes", synced["scores"])
     health = sender.mailbox_health()
     if health["warnings"]:
         from gtm.chat import post

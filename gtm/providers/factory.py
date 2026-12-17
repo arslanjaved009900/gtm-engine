@@ -22,9 +22,38 @@ class Built:
     missing: list[str] = field(default_factory=list)
 
 
+SENDER_MODES = ("instantly", "native", "smartlead")
+SENDER_KEYS = {"instantly": "INSTANTLY_API_KEY", "smartlead": "SMARTLEAD_API_KEY", "native": "MAILBOXES"}
+
+
 def sender_mode(client: str) -> str:
-    """'instantly' (default) or 'native' (our own SMTP/IMAP sender), per client via GTM_SENDER_<CLIENT>."""
-    return (optional_secret("GTM_SENDER", client) or "instantly").strip().lower()
+    """'instantly' (default), 'native' (our own SMTP/IMAP sender, "Layveo built-in") or 'smartlead', per
+    client via GTM_SENDER_<CLIENT>. An unknown value falls back to Instantly, as before."""
+    mode = (optional_secret("GTM_SENDER", client) or "instantly").strip().lower()
+    return mode if mode in SENDER_MODES else "instantly"
+
+
+def smartlead_sender(client: str):
+    """The client's Smartlead workspace, or None when SMARTLEAD_API_KEY(_<CLIENT>) is not set."""
+    key = optional_secret("SMARTLEAD_API_KEY", client)
+    if not key:
+        return None
+    from gtm.providers.smartlead import Smartlead
+    return Smartlead(key)
+
+
+def make_sender(client: str, settings: Settings):
+    """The client's chosen sender (see sender_mode), or None when its key or mailboxes are missing."""
+    mode = sender_mode(client)
+    if mode == "native":
+        return native_sender(client, settings)
+    if mode == "smartlead":
+        return smartlead_sender(client)
+    key = optional_secret("INSTANTLY_API_KEY", client)
+    if not key:
+        return None
+    from gtm.providers.instantly import Instantly
+    return Instantly(key)
 
 
 def native_sender(client: str, settings: Settings):
@@ -75,9 +104,10 @@ def build_providers(client: str, settings: Settings, *, strict: bool = False) ->
         from gtm.providers.treg_company import TregCompanyData
         companies = TregCompanyData(treg, settings.data_dir / client / "company_facts.json", jobs=settings.company_jobs)
     sender = instantly
-    if sender_mode(client) == "native":            # our own sender; Instantly still verifies emails
-        sender = native_sender(client, settings)
+    mode = sender_mode(client)
+    if mode != "instantly":                        # our own sender or Smartlead; Instantly still verifies emails
+        sender = make_sender(client, settings)
         if sender is None:
-            missing.append("MAILBOXES")
+            missing.append(SENDER_KEYS[mode])
     return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=sender,
                            companies=companies), missing)
