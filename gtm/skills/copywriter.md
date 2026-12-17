@@ -30,3 +30,13 @@ Never write "just following up", "bumping this", "circling back", "hope this fin
 ## When revising
 
 You may receive a critique with blocking issues and warnings. Fix every blocking issue. Address warnings unless doing so would make the email worse; if you keep something, explain why in `notes_for_reviewer`.
+
+## Writing a challenger
+
+Sometimes you are asked for ONE new version to test against the champion (the version that is winning). This is a controlled A/B test, so:
+
+- **Change only the element `next_test` names** (for example the subject line, the opening line, the angle, the offer framing or the call to action). Copy everything else from the champion word for word, including the follow-ups, unless `next_test` is about them.
+- **Keep the shape.** The same number of steps, the same day offsets, and only the placeholders the champion uses: the leads have no other data.
+- **Make the change big enough to matter.** A synonym or a reordered sentence won't show up in 250 people. Make a real, different bet on that one element, grounded in the test results and the learnings.
+- **Don't repeat what lost.** `versions_tried_so_far` lists what was tested and dropped.
+- Set `variant.tests` and `change` to the element you changed in a few words, and `hypothesis` to why it should get more positive replies. Leave `variant.retired` false; the engine sets the version's id.

@@ -22,3 +22,7 @@ The document does its job for this brief, every claim traces to proof, and the r
 - `blocking_reasons`: why it cannot go out, each one specific enough to fix. Empty when approving.
 - `notes`: short observations for the next version or for a person reading the log.
 - `confidence`: 1-5, how sure you are. Use 1-2 when the decision depends on facts you cannot check; the autopilot then waits for a person instead of approving.
+
+## Reviewing a challenger
+
+When the emails to review hold the champion and one challenger, and the notes say what the challenger tests, judge only whether the challenger is safe and good to send next to the champion: true claims, the same placeholders, one clear call to action, and a real change to the element it tests. Do not ask for changes to the champion; it is already running.

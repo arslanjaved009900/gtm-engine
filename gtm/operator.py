@@ -52,8 +52,11 @@ def build_sequences(seq: Sequence) -> list[dict]:
             # the wait BEFORE a step. Step i therefore carries step i+1's offset; the last carries 0.
             # (Putting it on the step itself sent email 2 right after email 1.)
             "delay": seq.variants[0].steps[i + 1].day_offset if i + 1 < n else 0,
-            "variants": [{"subject": to_instantly_text(s.subject), "body": to_html(s.body)}
-                         for s in variant_steps],
+            # A version a test dropped stays in place, switched off: Instantly tracks each person's
+            # version by position, so removing one would move people onto another version mid-sequence.
+            "variants": [{"subject": to_instantly_text(s.subject), "body": to_html(s.body),
+                          **({"v_disabled": True} if v.retired else {})}
+                         for s, v in zip(variant_steps, seq.variants)],
         })
     return [{"steps": steps}]
 
@@ -142,7 +145,8 @@ def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -
 
 
 def required_variables(seq: Sequence) -> set[str]:
-    used = {m for v in seq.variants for s in v.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")}
+    used = {m for v in seq.variants if not v.retired
+            for s in v.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")}
     return used - set(BUILTIN_VARS) - {"title"} - SENDER_VARS
 
 

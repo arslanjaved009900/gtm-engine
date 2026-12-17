@@ -15,7 +15,7 @@ import logging
 from dataclasses import dataclass, field
 
 from gtm import activity
-from gtm.agents.copywriter import write_linkedin, write_sequence
+from gtm.agents.copywriter import write_challenger, write_linkedin, write_sequence
 from gtm.agents.critic import Verdict, critique_sequence, judge
 from gtm.agents.icp import build_campaign_icp, build_general_icp
 from gtm.agents.intake import build_brain, research_website
@@ -28,11 +28,11 @@ from gtm.guardian import Decision, GuardianState, monitor, preflight
 from gtm.gates import gate
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
-from gtm.operator import (LaunchError, LaunchRecord, build_campaign, campaign_daily_limit, lead_payload,
-                          ready_leads, sender_first_name, sending_settings)
+from gtm.operator import (VAR_RE, LaunchError, LaunchRecord, build_campaign, build_sequences, campaign_daily_limit,
+                          lead_payload, ready_leads, sender_first_name, sending_settings)
 from gtm.sending import GAP_SETTINGS, Capacity, Schedule, plan_capacity, plan_schedule
 from gtm.providers.base import Enricher, PeopleSource, Sender, Verifier
-from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, GeneralICP, Sequence
+from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Challenger, GeneralICP, Sequence, Variant
 from gtm.store import ClientStore
 
 log = logging.getLogger(__name__)
@@ -152,6 +152,74 @@ class Pipeline:
             except Exception as exc:  # noqa: BLE001
                 log.warning("LinkedIn copy for %s failed: %s", campaign, exc)
         return CopyResult(seq_v, crit_v, rounds, verdict)
+
+    def write_challenger(self, campaign: str, champion_id: str, next_test: str, *, results: dict,
+                         learnings: list[str], feedback: str = "") -> tuple[Variant, Verdict]:
+        """Copywriter + Copy Critic: one new version that changes only `next_test` from the champion.
+        The engine keeps the champion's step count, day offsets and placeholders, whatever the draft says."""
+        activity.step("copywriter", "Writing a challenger to test against the winning emails", campaign)
+        brain = self.store.load("brain", BusinessBrain)
+        cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        brief = self._brief(campaign)
+        seq = self.store.load("sequence", Sequence, campaign=campaign)
+        champion = next(v for v in seq.variants if v.variant_id == champion_id)
+        draft: Challenger = write_challenger(self.llm, self.settings, brain, cicp, brief, seq, champion, next_test,
+                                             results=results, learnings=learnings, feedback=feedback)
+        from gtm.capacity import next_variant_id
+        v = draft.variant
+        steps = [s.model_copy(update={"day_offset": c.day_offset})
+                 for s, c in zip(v.steps, champion.steps)]
+        variant = Variant(variant_id=next_variant_id([x.variant_id for x in seq.variants]), angle=v.angle,
+                          steps=steps, retired=False, tests=draft.change or next_test)
+        problems = []
+        if len(v.steps) != len(champion.steps):
+            problems.append(f"challenger has {len(v.steps)} emails; the champion has {len(champion.steps)}")
+        allowed = {m for s in champion.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")}
+        extra = {m for s in variant.steps for m in VAR_RE.findall(f"{s.subject}\n{s.body}")} - allowed
+        if extra:
+            problems.append("challenger uses placeholders the leads don't have: " + ", ".join(sorted(extra)))
+        trial = Sequence(campaign_name=seq.campaign_name, variants=[variant],
+                         personalization_variables=seq.personalization_variables, notes_for_reviewer=draft.hypothesis)
+        critique = critique_sequence(self.llm, self.settings, trial, brain, cicp, brief)
+        verdict = judge(critique, self.settings)
+        if problems:
+            verdict = Verdict(passed=False, reasons=[*problems, *verdict.reasons])
+        return variant, verdict
+
+    def add_challenger(self, campaign: str, variant: Variant | None, retire: list[str], by: str) -> int:
+        """Save the next sequence version: the dropped versions switched off, the challenger appended (so
+        every version keeps its position in Instantly), approved by `by`."""
+        seq = self.store.load("sequence", Sequence, campaign=campaign)
+        variants = [v.model_copy(update={"retired": v.retired or v.variant_id in retire}) for v in seq.variants]
+        if variant is not None:
+            variants.append(variant)
+        if not any(not v.retired for v in variants):
+            raise LaunchError("refusing to switch off every email version")
+        version = self.store.save("sequence", seq.model_copy(update={"variants": variants}), campaign=campaign)
+        self.store.approve("sequence", by=by, campaign=campaign)
+        return version
+
+    def push_sequence(self, campaign: str) -> str:
+        """Campaign Operator: send the approved email versions to the running Instantly campaign."""
+        p = self._need_providers()
+        ls = self.lead_store(campaign)
+        rec = LaunchRecord(ls.dir).load()
+        self.store.require_approved("sequence", campaign, gate="G2")
+        version = self.store.status()[self.store.key("sequence", campaign)]["version"]
+        if not rec.get("campaign_id") or rec.get("sequence_version") == version:
+            return ""
+        seq = self.store.load("sequence", Sequence, campaign=campaign)
+        data = p.sender.update_campaign(rec["campaign_id"], {"sequences": build_sequences(seq)}) or {}
+        LaunchRecord(ls.dir).save({**rec, "sequence_version": version})
+        live = [v.variant_id for v in seq.variants if not v.retired]
+        off = [v.variant_id for v in seq.variants if v.retired]
+        self._emit("campaign.variants_updated", campaign, "campaign_operator", campaign_id=rec["campaign_id"],
+                   sequence_version=version, live=live, switched_off=off)
+        note = f"sending versions {', '.join(live)}" + (f"; switched off {', '.join(off)}" if off else "")
+        steps = ((data.get("sequences") or [{}])[0].get("steps") or []) if isinstance(data, dict) else []
+        if off and steps and not any(v.get("v_disabled") for v in (steps[0].get("variants") or [])):
+            note += " (Instantly did not confirm the switch-off; check the campaign)"
+        return note
 
     def write_linkedin_copy(self, campaign: str, feedback: str = "", seq: Sequence | None = None) -> list:
         """Copywriter: the LinkedIn invitation note and messages (campaigns/<c>/linkedin_copy.json), checked

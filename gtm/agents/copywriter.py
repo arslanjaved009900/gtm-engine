@@ -5,7 +5,8 @@ from __future__ import annotations
 from gtm.agents.base import block, skill
 from gtm.config import Settings
 from gtm.llm import LLM
-from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, CritiqueIssue, LinkedInCopy, Sequence
+from gtm.schemas import (BusinessBrain, CampaignBrief, CampaignICP, Challenger, Critique, CritiqueIssue,
+                         LinkedInCopy, Sequence, Variant)
 
 
 def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
@@ -30,6 +31,33 @@ def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
         )
     return llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
                           schema=Sequence, effort=settings.effort["copywriter"])
+
+
+def write_challenger(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
+                     brief: CampaignBrief, seq: Sequence, champion: Variant, next_test: str, *,
+                     results: dict, learnings: list[str], feedback: str = "") -> Challenger:
+    """One new version to test against the champion, changing only the element `next_test` names."""
+    parts = [
+        block("business_brain", brain),
+        block("campaign_icp", campaign_icp),
+        block("campaign_brief", brief),
+        block("champion", champion),
+        block("versions_tried_so_far", [{"variant_id": v.variant_id, "angle": v.angle, "tests": v.tests,
+                                         "dropped": v.retired} for v in seq.variants]),
+        block("test_results", results),
+        block("learnings", learnings or "None yet."),
+        block("next_test", next_test),
+        block("personalization_variables", [v.model_dump() for v in seq.personalization_variables]),
+    ]
+    if feedback:
+        parts.append(block("feedback_on_your_last_draft", feedback))
+    parts.append(
+        "Write ONE challenger version to run against the champion (see 'Writing a challenger' in your "
+        "instructions). Change only the element next_test names; keep everything else as the champion has "
+        f"it: the same {len(champion.steps)} steps, the same day offsets and the same placeholders. "
+        f"Sender: {brain.sender_persona.name}, {brain.sender_persona.title}. CTA type: {brief.cta_type}.")
+    return llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
+                          schema=Challenger, effort=settings.effort["copywriter"])
 
 
 def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,

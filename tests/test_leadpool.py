@@ -130,12 +130,46 @@ def test_a_complete_live_list_frees_its_slot_but_keeps_sending(client, settings,
     _live(client, settings, campaign_icp)
     from gtm.leads import LeadStore as LS
     LS(client.dir / "campaigns" / SLUG).save_state({"exhausted": True})
-    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg())
+    ap = Autopilot(make_pipe(client, settings, FakeLLM({})), cfg(max_widen_rounds=0))
     ap.advance(SLUG)
     cs = ap._campaign(SLUG)
     assert cs.list_done and not cs.retired and cs.stage == "live"
     assert cs.stop_reason.startswith("list complete: 1 people uploaded")
     assert ap.active() == [] and [n for n, _ in ap.live_campaigns()] == [SLUG]   # replies still handled
+
+
+def test_a_live_campaign_whose_search_runs_out_is_widened_before_it_gives_up_its_place(client, settings,
+                                                                                   campaign_icp):
+    from gtm.leads import LeadStore as LS
+    from gtm.schemas import WidenedSearch
+    _live(client, settings, campaign_icp)
+    LS(client.dir / "campaigns" / SLUG).save_state({"exhausted": True, "next_page": 9})
+    wider = campaign_icp.search_filters.model_copy(update={"person_titles": ["CFO", "VP Finance", "Controller"]})
+    from gtm.schemas import Review
+    llm = FakeLLM({"WidenedSearch": [WidenedSearch(search_filters=wider, what_changed="added VP Finance and "
+                                                   "Controller", same_persona_and_offer=True)],
+                   "Review": [Review(approve=True, blocking_reasons=[], notes=[], confidence=5)]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    ap.advance(SLUG)
+    cs = ap._campaign(SLUG)
+    assert cs.widened == 1 and not cs.list_done and ap.active() == [SLUG]          # keeps its place
+    assert client.is_approved("campaign_icp", SLUG)                                # the reviewer passed it
+    assert client.load("campaign_icp", type(campaign_icp), campaign=SLUG).search_filters.person_titles[-1] == "Controller"
+    assert any("search widened (round 1)" in a for a in ap.report.actions)
+
+
+def test_widening_that_would_change_the_persona_gives_up_the_place_instead(client, settings, campaign_icp):
+    from gtm.leads import LeadStore as LS
+    from gtm.schemas import WidenedSearch
+    _live(client, settings, campaign_icp)
+    LS(client.dir / "campaigns" / SLUG).save_state({"exhausted": True})
+    llm = FakeLLM({"WidenedSearch": [WidenedSearch(search_filters=campaign_icp.search_filters,
+                                                   what_changed="would need sales leaders",
+                                                   same_persona_and_offer=False)]})
+    ap = Autopilot(make_pipe(client, settings, llm), cfg())
+    ap.advance(SLUG)
+    cs = ap._campaign(SLUG)
+    assert cs.list_done and "would change who it's for" in cs.stop_reason and ap.active() == []
 
 
 def test_a_slot_freed_during_the_run_is_planned_in_the_same_run(client, settings, campaign_icp):

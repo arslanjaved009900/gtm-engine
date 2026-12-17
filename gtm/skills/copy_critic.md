@@ -24,3 +24,7 @@ Score each email from 1 to 5 on:
 Generic or AI-sounding phrasing, an opening line about the sender instead of the recipient, features instead of outcomes, length over the limits, a weak subject, repetition across steps, a follow-up that adds nothing new.
 
 For every issue, `fix` is a concrete rewrite or instruction, not "make it better". Be fair: do not invent problems to look thorough. If an email is good, say so with high scores and no issues.
+
+## Reviewing a challenger
+
+When the sequence holds a single version whose `tests` field is set, it is a challenger written to change one element of a winning version. Review it by the same rules. Do not flag it for being close to the original elsewhere; that is the point of a controlled test.

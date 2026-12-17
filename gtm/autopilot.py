@@ -7,11 +7,21 @@ Each run (queued hourly by the app, or right after a person acts on the page) do
                   settings). Meetings are looked after: calendar changes, reminders (gtm/meetings.py).
   2. Guard        Deliverability Guardian checks every live campaign (throttle or pause); with our own
                   sender, mailbox health and weekly inbox placement tests (gtm/placement.py).
-  3. Analyze      Performance Analyst, at most once a day: verdicts per campaign and learnings, judged on
-                  meetings and cost per meeting. Nova's weekly report on Mondays (gtm/weekly.py).
-  4. Plan         Campaign Strategist writes briefs until the client has `max_active_campaigns`.
-  5. Advance      Each campaign moves through its steps: campaign target -> review -> emails ->
-                  review -> list -> qualify -> research -> launch -> activate.
+  3. Analyze      Performance Analyst, only at A/B test checkpoints (every live email version reached
+                  `test_sample_per_variant` people, they had the whole sequence, plus
+                  `test_reply_wait_days`): names the champion, the losers and the next test, judged on
+                  meetings and cost per meeting first. Nova's weekly report on Mondays (gtm/weekly.py).
+  4. Challengers  Copywriter writes one challenger (one change from the champion), the Copy Critic and
+                  the Reviewer check it, the Operator adds it in Instantly and switches the losers off.
+                  After `max_test_rounds` under `min_positive_reply_rate` the campaign stops.
+  5. Plan         Campaign Strategist plans one big, long-lived campaign at a time, up to
+                  `max_active_campaigns`: a second only once every running one has a test verdict, and
+                  not within `min_days_between_new_campaigns`. It sees the inboxes' real capacity.
+  6. Advance      Each campaign moves through its steps: campaign target -> review -> emails ->
+                  review -> list -> qualify -> research -> launch -> activate. The Capacity Planner
+                  (gtm/capacity.py) keeps `runway_days` of people ready, no more than `max_runway_days`;
+                  when the search runs out the Strategist widens the same campaign (up to
+                  `max_widen_rounds`) before it gives up its place.
 
 Approvals: with `auto_approve` on, the Autopilot Reviewer replaces the person at gates G1 and G2,
 but only when the code checks also pass (proof ids exist, scoring sums to 100, the Copy Critic
@@ -46,17 +56,18 @@ from gtm.agents.analyst import analyze, outcomes
 from gtm.agents.critic import judge
 from gtm.agents.replies import handle_replies, write_follow_up
 from gtm.agents.reviewer import review
-from gtm.agents.strategist import plan_campaigns
+from gtm.agents.strategist import plan_campaigns, widen_search
+from gtm.capacity import Runway, checkpoint_due, daily_sends, new_people_per_day, runway, variant_stats
+from gtm.leadpool import funnel, lead_pools, seed_from_pool
+from gtm.leads import LeadStore, jsonl_lines, now
+from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
 from gtm.knowledge import Knowledge
 from gtm.meetings import campaign_meetings, change_from_reply, thread_from_reply
 from gtm.booking import BookingRules, MeetingBook, Slot, calendar_from_env, find_slots, mentions_times
 from gtm.crm import Pipeline as Deals
 from gtm.followups import FollowUps, out_of_office, referral_lead
-from gtm.leadpool import funnel, lead_pools, seed_from_pool
-from gtm.leads import LeadStore, jsonl_lines, now
-from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
 from gtm.sending import GAP_SETTINGS, zone_for
-from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
+from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Review, Sequence
 from gtm.store import ClientStore, GateError, slugify
 
 log = logging.getLogger(__name__)
@@ -64,6 +75,7 @@ log = logging.getLogger(__name__)
 ACTOR = "autopilot"
 ANSWERED = {"interested", "question", "objection", "referral", "not_now"}
 STOP = {"unsubscribe", "not_interested"}
+ANSWERED_POSITIVE = ("interested", "question", "referral")   # what counts as a positive reply
 FINISH_DAYS = 14          # a 3-4 step sequence finishes within two weeks of the last upload
 LOW_YIELD_SCORED = 120    # people scored before a campaign can be stopped for low yield
 LOW_YIELD_RATE = 0.03     # under 3% of scored people fit: the search finds the wrong people
@@ -106,8 +118,27 @@ class AutopilotSettings(BaseModel):
     auto_activate: bool = Field(True, description="Start sending once leads are uploaded.")
     reply_mode: str = Field("draft", description="'send' answers replies; 'draft' saves answers for a person; "
                                                  "'off' leaves replies alone.")
-    max_active_campaigns: int = 2
-    leads_per_campaign: int = 300
+    max_active_campaigns: int = Field(2, description="Campaigns building lists at once. A second one starts only "
+                                                     "once every running campaign has had a test verdict, or "
+                                                     "can't find enough people to fill the inboxes.")
+    leads_per_campaign: int = Field(5000, description="Safety ceiling on one campaign's list; the lead runway "
+                                                      "decides how many are actually added.")
+    # Capacity Planner and testing (see gtm/capacity.py)
+    runway_days: int = Field(7, description="Days of sending to keep ready in each campaign (people who fit, "
+                                            "researched, or in Instantly not yet contacted).")
+    max_runway_days: int = Field(14, description="Never build or research more than this many days ahead.")
+    test_sample_per_variant: int = Field(250, description="People each email version must reach before a test "
+                                                          "is judged.")
+    test_reply_wait_days: int = Field(3, description="Business days to wait after the sample's last email for "
+                                                     "late replies.")
+    max_test_rounds: int = Field(3, description="Test rounds below the success bar before a campaign stops "
+                                                "and a new segment is planned.")
+    min_positive_reply_rate: float = Field(0.005, description="Success bar: positive replies per person "
+                                                              "contacted (0.005 = 0.5%).")
+    max_widen_rounds: int = Field(2, description="Times a campaign's search is widened (same persona and "
+                                                 "offer) before it gives up its place to a new campaign.")
+    min_days_between_new_campaigns: int = Field(7, description="Days between two newly planned campaigns, "
+                                                               "unless none is running.")
     list_batch: int = 100                 # leads per list step; scoring is cheap, the email lookup only for fits
     research_accounts_per_run: int = 40
     min_reviewer_confidence: int = 3
@@ -116,7 +147,7 @@ class AutopilotSettings(BaseModel):
     # Spending limits for AI and lead data (Claude plus Treg). Hitting one pauses the work it covers.
     max_usd_per_day: float = Field(5.0, description="All campaigns together, per UTC day.")
     max_usd_per_month: float = Field(60.0, description="All campaigns together, per calendar month.")
-    max_usd_per_campaign: float = Field(8.0, description="One campaign, from planning to its last upload.")
+    max_usd_per_campaign: float = Field(100.0, description="One campaign, from planning to its last upload.")
     max_usd_per_lead: float = Field(0.5, description="One campaign's spend per uploaded lead, checked once "
                                                      "it has spent $5.")
     max_minutes_per_run: float = 35.0
@@ -129,7 +160,7 @@ class AutopilotSettings(BaseModel):
                                               "website name.")
     max_senders: int = 30
     daily_limit_per_inbox: int = 25
-    max_enrichment_credits: int = 300
+    max_enrichment_credits: int = 3000
     min_fit_score: int = 60
     sending_timezone: str = "America/Detroit"
     sending_window: str = "09:00-17:00"
@@ -211,6 +242,12 @@ class CampaignState:
     pending_target: str = ""              # a person's chat instruction: rewrite the target with it
     pending_copy: str = ""                # a person's chat instruction: (re)write the emails with it
     go: list[str] = field(default_factory=list)   # manual agents a person told to go ahead (this run)
+    widened: int = 0                      # times its search was widened (same persona and offer)
+    test_round: int = 1                   # the A/B test round now running
+    sample_at: str = ""                   # when every live version reached the test sample
+    champion: str = ""                    # the email version the challenger has to beat
+    challenger: dict = field(default_factory=dict)   # the next test the analyst asked for, until it runs
+    last_verdict_at: str = ""             # when the last test checkpoint was judged
 
 
 @dataclass
@@ -267,7 +304,7 @@ class Autopilot:
         from gtm.chat import NAMES
         why = "the autopilot is off" if not self.cfg.enabled else "it is set to manual"
         self._wait(cs, f"a person to tell @{NAMES.get(agent, agent)} to go ahead in the chat ({why})")
-        return None
+        return
 
     # ------------------------------------------------------------------ state
     def _load_state(self) -> dict:
@@ -421,7 +458,7 @@ class Autopilot:
             # frees its slot, and the strategist fills it now instead of an hour later.
             for step in (self.chat, self.send_approved, self.replies, self.linkedin, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
-                         self.weekly_report, self.plan, self.advance_all, self.plan):
+                         self.challengers, self.weekly_report, self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:
@@ -882,46 +919,167 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 3. analyze
     def analyze(self) -> None:
+        """Performance Analyst, only at test checkpoints: when every live email version of a campaign has
+        reached test_sample_per_variant people, they have had the whole sequence, and test_reply_wait_days
+        business days have passed for late replies (gtm/capacity.py). No model call before that."""
         if self.mode("analyst") == "off" or not self.cfg.enabled:
             return
-        activity.step("analyst", "Analysing campaign results")
         sender = self._sender()
-        last = self.state.get("last_analysis") or ""
-        if sender is None or (last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(hours=23)):
+        if sender is None:
             return
-        rows = []
+        activity.step("analyst", "Checking which campaigns have enough results to judge")
+        cfg, rows = self.cfg, []
         meetings = campaign_meetings(self.store.dir)
         for name, rec in self.live_campaigns():
-            stats = sender.campaign_stats(rec["campaign_id"])
-            if stats.sent == 0:
+            cs = self._campaign(name)
+            if cs.retired or rec.get("status") != "active" or not self.store.versions("sequence", name):
                 continue
-            steps = sender.step_stats(rec["campaign_id"]) if hasattr(sender, "step_stats") else []
-            replies = self._reply_counts(name)
-            icp = self.store.load("campaign_icp", CampaignICP, campaign=name)
             seq = self.store.load("sequence", Sequence, campaign=name)
-            rows.append({"campaign": name, "segment": icp.segment_definition, "persona": icp.persona_role,
-                         "trigger": icp.trigger.name, "angle": icp.angle_hypothesis,
-                         "variants": {v.variant_id: v.angle for v in seq.variants},
-                         "sent": stats.sent, "replies": stats.replies, "bounced": stats.bounced,
-                         "unsubscribed": stats.unsubscribed, "complaints": stats.complaints,
-                         "reply_categories": replies, "per_step": steps,
-                         **outcomes(meetings.get(name), self._ledger()["campaigns"].get(name, 0.0), replies)})
+            live = [i for i, v in enumerate(seq.variants) if not v.retired]
+            per = variant_stats(sender.step_stats(rec["campaign_id"]) if hasattr(sender, "step_stats") else [],
+                                len(seq.variants))
+            if not live or any(per[i]["contacted"] < cfg.test_sample_per_variant for i in live):
+                continue
+            if not cs.sample_at:
+                cs.sample_at = now()
+                self._put(name, cs)
+            due, when = checkpoint_due(cs.sample_at, sequence_days(seq), cfg.test_reply_wait_days)
+            if not due:
+                cs.stage = f"testing: judged on {when:%b %d}"
+                self._put(name, cs)
+                continue
+            stats = sender.campaign_stats(rec["campaign_id"])
+            replies = self._reply_counts(name)
+            positive = sum(replies.get(k, 0) for k in ANSWERED_POSITIVE)
+            contacted = sum(p["contacted"] for p in per) or stats.sent
+            icp = self.store.load("campaign_icp", CampaignICP, campaign=name)
+            rows.append({
+                "campaign": name, "segment": icp.segment_definition, "persona": icp.persona_role,
+                "trigger": icp.trigger.name, "angle": icp.angle_hypothesis,
+                "test_round": cs.test_round, "rounds_allowed": cfg.max_test_rounds, "champion": cs.champion,
+                "versions": [{"variant_id": v.variant_id, "angle": v.angle, "tests": v.tests,
+                              "switched_off": v.retired, **per[i],
+                              "reply_rate": round(per[i]["replies"] / per[i]["contacted"], 4) if per[i]["contacted"] else 0}
+                             for i, v in enumerate(seq.variants)],
+                "contacted": contacted, "sent": stats.sent, "replies": stats.replies, "bounced": stats.bounced,
+                "unsubscribed": stats.unsubscribed, "complaints": stats.complaints,
+                "positive_reply_rate": round(positive / contacted, 4) if contacted else 0,
+                "reply_categories": replies,
+                **outcomes(meetings.get(name), self._ledger()["campaigns"].get(name, 0.0), replies),
+                "positive_replies": positive})
         if not rows:
             return
         self._check_budget()
-        report = analyze(self.pipe.llm, self.pipe.settings, rows, self.state.get("learnings", []))
+        activity.step("analyst", f"Judging {len(rows)} campaign test(s)")
+        report = analyze(self.pipe.llm, self.pipe.settings, rows, self.state.get("learnings", []),
+                         rules={"sample_per_version": cfg.test_sample_per_variant,
+                                "rounds_allowed": cfg.max_test_rounds,
+                                "success_bar_positive_reply_rate": cfg.min_positive_reply_rate})
         self._archive("performance", report)
         self.state["learnings"] = report.learnings[:30]
-        self.state["last_analysis"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.state["last_analysis"] = now()
+        by_name = {r["campaign"]: r for r in rows}
         for v in report.verdicts:
-            if v.campaign not in self.state["campaigns"]:
+            row = by_name.get(v.campaign)
+            if row is None:
                 continue
-            cs = self._campaign(v.campaign)
-            cs.verdict = f"{v.decision}: {v.reason}"
-            if v.decision == "stop":
-                cs.retired = True            # current sequence finishes; no new leads are added
-            self._put(v.campaign, cs)
-        self.report.actions.append(f"analyzed {len(rows)} live campaign(s): {report.summary[:160]}")
+            self._apply_verdict(v.campaign, v, row)
+        self.report.actions.append(f"judged {len(rows)} campaign test(s): {report.summary[:160]}")
+
+    def _apply_verdict(self, name: str, v, row: dict) -> None:
+        cfg, cs = self.cfg, self._campaign(name)
+        round_no = cs.test_round
+        cs.verdict, cs.last_verdict_at, cs.sample_at = f"round {round_no}: {v.decision}: {v.reason}", now(), ""
+        cs.test_round = round_no + 1
+        ids = [x["variant_id"] for x in row["versions"] if not x["switched_off"]]
+        champion = v.champion if v.champion in ids else (v.winning_variant if v.winning_variant in ids else
+                                                         (cs.champion if cs.champion in ids else ids[0]))
+        below = row["positive_reply_rate"] < cfg.min_positive_reply_rate
+        if v.decision == "stop" or (round_no >= cfg.max_test_rounds and below):
+            why = v.reason if v.decision == "stop" else (
+                f"{round_no} test round(s) and the best positive reply rate is {row['positive_reply_rate']:.2%}, "
+                f"under the {cfg.min_positive_reply_rate:.1%} bar")
+            self._put(name, cs)
+            self._stop(name, cs, f"test verdict: {why}")
+            self._put(name, cs)
+            return
+        cs.champion = champion
+        if v.decision == "retarget":
+            cs.pending_target = f"The test results say the list is off: {v.reason}"
+        retire = [x for x in v.retire_variants if x in ids and x != champion]
+        if v.decision in ("iterate_copy", "scale", "retarget") and (v.next_test or retire):
+            cs.challenger = {"champion": champion, "retire": retire, "next_test": v.next_test,
+                             "results": {"round": round_no, "versions": row["versions"],
+                                         "positive_reply_rate": row["positive_reply_rate"]}}
+        self._put(name, cs)
+        self._emit("campaign.judged", name, round=round_no, decision=v.decision, champion=champion,
+                   retire=retire, next_test=v.next_test)
+
+    def challengers(self) -> None:
+        """Copywriter writes the challenger the Analyst asked for (one change from the champion), the Copy
+        Critic and the Reviewer check it, and the Operator adds it to the running Instantly campaign and
+        switches the losers off."""
+        for name, rec in self.live_campaigns():
+            cs = self._campaign(name)
+            if not cs.challenger or cs.retired:
+                continue
+            try:
+                self._run_challenger(name, cs)
+            except OutOfBudget:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one campaign's test must not stop the others
+                log.exception("Challenger for %s failed", name)
+                self.report.errors.append(f"{name}: challenger: {type(exc).__name__}: {exc}")
+            self._put(name, cs)
+
+    def _run_challenger(self, name: str, cs: CampaignState) -> None:
+        c = cs.challenger
+        variant = None
+        if c.get("next_test"):
+            if not self._may("copywriter", cs):
+                return self._hold("copywriter", cs)
+            self._check_budget()
+            feedback = ""
+            for _ in range(self.cfg.max_redos + 1):
+                variant, verdict = self.pipe.write_challenger(name, c["champion"], c["next_test"],
+                                                              results=c.get("results") or {},
+                                                              learnings=self.state.get("learnings", []),
+                                                              feedback=feedback)
+                if verdict.passed:
+                    break
+                feedback = "; ".join(verdict.reasons)
+                variant = None
+            if variant is None:
+                self.report.actions.append(f"{name}: the challenger didn't pass the Copy Critic ({feedback[:160]}); "
+                                           "the champion keeps running alone this round")
+            elif self.mode("reviewer") != "auto" and "reviewer" not in cs.go and "copywriter" not in cs.go:
+                return self._wait(cs, f"a person to approve the new challenger email version ({variant.tests}): "
+                                      "tell @Copywriter to go ahead in the chat")
+            elif self.mode("reviewer") == "auto":
+                r = self._review_challenger(name, variant)
+                if not r.approve or r.confidence < self.cfg.min_reviewer_confidence:
+                    self.report.actions.append(f"{name}: the reviewer turned the challenger down "
+                                               f"({'; '.join(r.blocking_reasons or r.notes)[:160]})")
+                    variant = None
+        version = self.pipe.add_challenger(name, variant, c.get("retire") or [], by=ACTOR)
+        note = self.pipe.push_sequence(name)
+        cs.challenger, cs.waiting_for = {}, ""
+        self.report.actions.append(f"{name}: test round {cs.test_round} started"
+                                   + (f" with challenger {variant.variant_id} ({variant.tests})" if variant else "")
+                                   + f"; emails v{version}: {note}")
+
+    def _review_challenger(self, name: str, variant) -> Review:
+        seq = self.store.load("sequence", Sequence, campaign=name)
+        champion = next(v for v in seq.variants if v.variant_id == self._campaign(name).champion)
+        doc = seq.model_copy(update={"variants": [champion, variant],
+                                     "notes_for_reviewer": f"Challenger {variant.variant_id} tests: {variant.tests}. "
+                                                           "Judge only whether it is safe and good to send."})
+        context = {"business_brain": self.store.load("brain", BusinessBrain),
+                   "general_icp": self.store.load("general_icp", GeneralICP),
+                   "campaign_brief": self.pipe._brief(name),
+                   "campaign_icp": self.store.load("campaign_icp", CampaignICP, campaign=name)}
+        self._check_budget()
+        return review(self.pipe.llm, self.pipe.settings, kind="sequence", document=doc, context=context)
 
     def _reply_counts(self, name: str) -> dict[str, int]:
         path = self.store.dir / "campaigns" / name / "replies.jsonl"
@@ -953,12 +1111,25 @@ class Autopilot:
         if self.mode("strategist") == "manual" and not self.plan_go:
             return
         activity.step("strategist", "Planning the next campaigns")
-        open_slots = self.cfg.max_active_campaigns - len(self.active())
-        if self.mode("strategist") == "manual":
+        active = self.active()
+        open_slots = self.cfg.max_active_campaigns - len(active)
+        told = self.mode("strategist") == "manual"
+        if told:
             open_slots = min(max(open_slots, 0), 1)    # told to go ahead: one new campaign
             self.plan_go = False if open_slots else self.plan_go
         if open_slots <= 0:
             return
+        if active and not told:
+            # Fewer, bigger campaigns: a second one starts only after every running campaign has a test
+            # verdict (or has given up its place), and not within min_days_between_new_campaigns.
+            unproven = [n for n in active if not self._campaign(n).last_verdict_at]
+            if unproven:
+                return
+            last = self.state.get("last_planned_at") or ""
+            if last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(
+                    days=self.cfg.min_days_between_new_campaigns):
+                return
+        open_slots = 1                             # one new campaign at a time
         today = datetime.now(timezone.utc).date().isoformat()
         if self.state.get("scout_failures", []).count(today) >= MAX_SCOUT_FAILS_PER_DAY:
             self.report.waiting.append(f"a person: {MAX_SCOUT_FAILS_PER_DAY} planned segments had too few people "
@@ -983,6 +1154,8 @@ class Autopilot:
                               self.store.load("general_icp", GeneralICP), existing=existing,
                               learnings=self.state.get("learnings", []), how_many=open_slots,
                               guidance=guidance.strip(), lead_pools=pools, lead_source=source,
+                              capacity={**self.capacity(), "weeks_of_sending": 6,
+                                        "campaigns_running": len(active)},
                               linkedin=linkedin.available(self.store.dir))
         pool_ids = {p["pool_id"] for p in pools}
         self._archive("plans", plan)
@@ -1007,8 +1180,10 @@ class Autopilot:
             from_pool = pc.from_pool if pc.campaign_type == "lead_pool" and pc.from_pool in pool_ids else ""
             (folder / "brief.yaml").write_text(json.dumps(
                 {**brief.model_dump(), "planned_by": ACTOR, "risks": pc.risks,
-                 "campaign_type": pc.campaign_type, "from_pool": from_pool}, indent=2))
+                 "campaign_type": pc.campaign_type, "from_pool": from_pool,
+                 "estimated_audience": pc.estimated_audience, "widen_options": pc.widen_options}, indent=2))
             self._put(slug, CampaignState(stage="planned"))
+            self.state["last_planned_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             if linkedin.plan_channels(self.store.dir, slug, pc.channels):
                 self.report.actions.append(f"{slug}: email and LinkedIn")
             taken.add(slug)
@@ -1073,6 +1248,113 @@ class Autopilot:
     def _wait(self, cs: CampaignState, reason: str) -> None:
         cs.waiting_for = reason
 
+    # ------------------------------------------------------------------ capacity (gtm/capacity.py)
+    def _steps(self, name: str) -> int:
+        if self.store.versions("sequence", name):
+            seq = self.store.load("sequence", Sequence, campaign=name)
+            return max(1, len(seq.variants[0].steps))
+        return 4
+
+    def _waiting_in_instantly(self, name: str, rec: dict) -> int:
+        """People uploaded to Instantly who haven't had their first email yet."""
+        cache = self.__dict__.setdefault("_waiting_cache", {})
+        if name not in cache:
+            sender, n = self._sender(), 0
+            if sender is not None and rec.get("campaign_id"):
+                try:
+                    raw = sender.campaign_stats(rec["campaign_id"]).raw or {}
+                    n = max(0, int(raw.get("leads_count") or 0) - int(raw.get("contacted_count") or 0))
+                except Exception as exc:  # noqa: BLE001 - unknown means "assume none waiting"
+                    log.warning("Could not read %s's waiting leads: %s", name, exc)
+            cache[name] = n
+        return cache[name]
+
+    def capacity(self) -> dict:
+        """What the client's inboxes can send, for the Strategist and the lead runway."""
+        if "_capacity" in self.__dict__:
+            return self.__dict__["_capacity"]
+        out: dict = {}
+        if self._sender() is not None:
+            try:
+                accounts = self._accounts()
+                senders = self.cfg.sender_emails or (self._pick_senders() if self.cfg.auto_pick_senders else [])
+                sends = daily_sends(accounts, senders or None)
+                per_day = new_people_per_day(sends, 4)
+                out = {"inboxes": len(senders) or sum(1 for a in accounts if a.active),
+                       "emails_per_day": sends, "new_people_per_day": round(per_day),
+                       "new_people_per_week": round(per_day * 5),
+                       "people_for_one_test_round": 2 * self.cfg.test_sample_per_variant,
+                       "max_campaigns": self.cfg.max_active_campaigns,
+                       "runway_days": self.cfg.runway_days}
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Could not read sending capacity: %s", exc)
+        self.__dict__["_capacity"] = out
+        return out
+
+    def _runway(self, name: str, counts: dict) -> Runway | None:
+        """How many days of sending this campaign has ready, and how many people to add. None when the
+        inboxes can't be read (then the list grows in batches up to leads_per_campaign, as before)."""
+        cap = self.capacity()
+        if not cap.get("emails_per_day"):
+            return None
+        rec = LaunchRecord(self.store.dir / "campaigns" / name).load()
+        sharing = max(1, len(self.active()))
+        sends = rec.get("daily_total") or cap["emails_per_day"] / sharing
+        return runway(per_day=new_people_per_day(sends, self._steps(name)),
+                      qualified=counts.get("qualified", 0), researched=counts.get("researched", 0),
+                      waiting=self._waiting_in_instantly(name, rec) if rec.get("campaign_id") else 0,
+                      runway_days=self.cfg.runway_days, max_runway_days=self.cfg.max_runway_days)
+
+    def _sync_brief_limits(self, name: str) -> None:
+        """Briefs written under older, smaller lead-data limits take the current setting."""
+        path = self.store.dir / "campaigns" / name / "brief.yaml"
+        brief = self.store.read_brief(name)
+        if int(brief.get("max_enrichment_credits") or 0) < self.cfg.max_enrichment_credits:
+            path.write_text(json.dumps({**brief, "max_enrichment_credits": self.cfg.max_enrichment_credits},
+                                       indent=2))
+
+    def _widen(self, name: str, cs: CampaignState) -> bool | None:
+        """Strategist: the search ran out before the runway was full. Widen the same campaign (same
+        persona and offer) up to max_widen_rounds times; after that, it gives up its place."""
+        if cs.widened >= self.cfg.max_widen_rounds:
+            return self._list_complete(name, cs, f"the search ran out after widening {cs.widened} time(s)")
+        if not self._may("strategist", cs):
+            return self._hold("strategist", cs)
+        activity.step("strategist", "Widening the campaign's search", name)
+        self._check_budget()
+        icp = self.store.load("campaign_icp", CampaignICP, campaign=name)
+        brief = self.store.read_brief(name)
+        source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
+        w = widen_search(self.pipe.llm, self.pipe.settings, self.store.load("brain", BusinessBrain), icp,
+                         CampaignBrief.model_validate(brief), funnel=funnel(self.store.dir / "campaigns" / name),
+                         widen_options=brief.get("widen_options") or [], round_no=cs.widened + 1,
+                         lead_source=source)
+        cs.widened += 1
+        if not w.same_persona_and_offer:
+            return self._list_complete(name, cs, f"widening further would change who it's for ({w.what_changed})")
+        v = self.store.save("campaign_icp", icp.model_copy(update={"search_filters": w.search_filters}), campaign=name)
+        leads = LeadStore(self.store.dir / "campaigns" / name)
+        leads.save_state({**leads.state(), "exhausted": False, "next_page": 1})
+        self.report.actions.append(f"{name}: search widened (round {cs.widened}): {w.what_changed}; "
+                                   f"campaign target v{v} goes to review")
+        self._emit("campaign.widened", name, round=cs.widened, change=w.what_changed, version=v)
+        return True
+
+    def _list_complete(self, name: str, cs: CampaignState, why: str) -> None:
+        """No more people to add: Instantly keeps sending, and the campaign gives up its place."""
+        counts = LeadStore(self.store.dir / "campaigns" / name).counts()
+        if not counts.get("uploaded"):
+            cs.retired = True
+            cs.stop_reason = cs.stop_reason or why
+            return
+        cs.filled_at = cs.filled_at or now()
+        if not cs.list_done:
+            cs.list_done = True
+            cs.stop_reason = cs.stop_reason or (f"list complete: {counts['uploaded']} people uploaded; {why}; "
+                                                "Instantly keeps sending the sequence")
+            self.report.actions.append(f"{name}: list complete ({why}); its place goes to the next campaign")
+        return
+
     def _progress(self, name: str) -> int:
         """Leads that got somewhere: checked emails and people who fit."""
         counts = LeadStore(self.store.dir / "campaigns" / name).counts()
@@ -1132,7 +1414,9 @@ class Autopilot:
         pool = sum(counts.get(k, 0) for k in ("verified", "qualified", "researched", "uploaded"))
         # Searching stops when the source runs out, but people already found may still need emails.
         more = not state.get("exhausted") or counts.get("found", 0) > 0
-        can_grow = pool < cfg.leads_per_campaign and more and not cs.stop_reason
+        rw = self._runway(name, counts)            # None: inboxes unknown; grow in batches as before
+        short = rw is None or rw.need > 0
+        can_grow = pool < cfg.leads_per_campaign and more and not cs.stop_reason and short
         if counts.get("verified") and not cs.stop_reason:
             if not self._may("qualifier", cs):
                 return self._hold("qualifier", cs)
@@ -1163,10 +1447,14 @@ class Autopilot:
         elif not s.is_approved("sequence", name):
             return self._gate(name, cs, "sequence")
         else:
-            if counts.get("qualified") and not cs.stop_reason:
+            # Research only what the next runway_days of sending needs: research ages, and costs.
+            upload_ready = counts.get("researched", 0) + (
+                self._waiting_in_instantly(name, LaunchRecord(s.dir / "campaigns" / name).load()) if rw else 0)
+            room = cfg.research_accounts_per_run if rw is None else max(0, rw.target - upload_ready)
+            if counts.get("qualified") and not cs.stop_reason and room > 0:
                 if not self._may("researcher", cs):
                     return self._hold("researcher", cs)
-                r = self.pipe.research(name, max_accounts=cfg.research_accounts_per_run,
+                r = self.pipe.research(name, max_accounts=min(cfg.research_accounts_per_run, room),
                                        stop_share=RESEARCH_STOP_SHARE)
                 cs.stage = "researching"
                 self.report.actions.append(f"{name}: researched {r.accounts} companies for {r.leads} leads"
@@ -1192,6 +1480,7 @@ class Autopilot:
             if not self._may("list_builder", cs):
                 return self._hold("list_builder", cs)
             self._set_deadline()
+            self._sync_brief_limits(name)
             r = self.pipe.build_list(name, min(cfg.list_batch, cfg.leads_per_campaign - pool))
             cs.stage = "building_list"
             self.report.actions.append(f"{name}: list +{r.added} found, {r.verified} verified")
@@ -1199,18 +1488,21 @@ class Autopilot:
                 self._wait(cs, "more enrichment credits or wider targeting: the list stopped growing")
                 return None
             return True
+        ran_out = not cs.stop_reason and short and (not more or pool >= cfg.leads_per_campaign)
         if counts.get("uploaded"):
-            if not cs.filled_at:                   # every lead it will get is uploaded: the sequence runs out
-                cs.filled_at = now()
             if LaunchRecord(s.dir / "campaigns" / name).load().get("status") == "active":
                 cs.stage = "live"
-                if not cs.list_done:               # nothing left to add: free the slot for a new campaign
-                    cs.list_done = True
-                    cs.stop_reason = cs.stop_reason or (f"list complete: {counts['uploaded']} people uploaded; "
-                                                        "Instantly keeps sending the sequence")
-                    self.report.actions.append(f"{name}: list complete, its slot is free for the next campaign")
+                if ran_out and pool < cfg.leads_per_campaign:
+                    return self._widen(name, cs)   # same persona and offer, wider search, before a new campaign
+                if ran_out:
+                    return self._list_complete(name, cs, f"it reached its {cfg.leads_per_campaign}-person ceiling")
+                if rw is not None and not cs.list_done:
+                    cs.waiting_for = ""
+                    cs.stage = f"live: {rw.summary()}"[:120]
                 return None
             return self._launch(name, cs)
+        if ran_out and cs.scouted and cs.widened < cfg.max_widen_rounds and not state.get("scout_only"):
+            return self._widen(name, cs)
         self._wait(cs, "no leads left to add: the search is exhausted; the strategist will plan a new slice")
         cs.retired = (state.get("exhausted", False) or bool(cs.stop_reason)) and not counts.get("uploaded")
         if cs.retired:
@@ -1370,6 +1662,11 @@ class Autopilot:
         self._check_budget()
         r = review(self.pipe.llm, settings, kind=doc, document=document, context=context)
         return ([] if r.approve else (r.blocking_reasons or ["the reviewer did not approve"])), r.notes, r.confidence
+
+
+def sequence_days(seq: Sequence) -> int:
+    """Days from a person's first email to their last (each step's offset counts from the one before)."""
+    return sum(s.day_offset for s in seq.variants[0].steps) if seq.variants else 0
 
 
 def website_domain(url: str) -> str:

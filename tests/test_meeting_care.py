@@ -422,10 +422,15 @@ def test_the_analyst_judges_on_meetings_and_cost(client, settings, campaign_icp)
     from gtm.schemas import PerformanceReport
     _live(client, settings, campaign_icp)
     _book(client, MON_NOON + timedelta(days=2))
-    sender = ReplySender(stats=CampaignStats(sent=200, replies=6))
+    sender = ReplySender(stats=CampaignStats(sent=600, replies=6))
+    # the Analyst only runs at a test checkpoint: every version has its sample and the wait is over
+    sender.step_stats = lambda cid: [{"step": 0, "variant": v, "sent": 300, "replies": 3} for v in range(5)]
     llm = FakeLLM({"PerformanceReport": [PerformanceReport(summary="ok", verdicts=[], learnings=[],
                                                            next_campaign_ideas=[])]})
     ap = _ap(client, settings, llm, sender, None)
+    cs = ap._campaign(SLUG)
+    cs.sample_at = "2026-01-05T00:00:00+00:00"
+    ap._put(SLUG, cs)
     ap.state.setdefault("spend", {"days": {}, "campaigns": {}})["campaigns"] = {SLUG: 12.5}
     ap.analyze()
     prompt = llm.calls[0][1]
