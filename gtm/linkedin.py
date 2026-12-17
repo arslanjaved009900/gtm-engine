@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from gtm.leads import Lead, LeadStore, contact_key, jsonl_lines, now
+from gtm.leads import Lead, LeadStore, contact_key, jsonl_lines, now, remember_images
 from gtm.providers.unipile import (CannotInviteYet, Disconnected, InviteLimit, NotFound, PushBack, Throttled, Unipile,
                                    UnipileError, public_identifier, trim_note)
 
@@ -1021,10 +1021,12 @@ class LinkedInRunner:
         t = self.now()
         pid = public_identifier(lead.linkedin_url)
         try:
-            m = Unipile.member(self.client.profile(acc["account_id"], pid))
+            profile = self.client.profile(acc["account_id"], pid)
         except NotFound:
             row.update(stage="skipped", stop_reason="LinkedIn profile not found")
             return ""
+        m = Unipile.member(profile)
+        remember_images(self._cdir(name), lead, Unipile.photo(profile), Unipile.company_logo(profile))
         row.update(provider_id=m["id"], member_id=m["member_id"], public_id=m["public_identifier"] or pid)
         if not row["provider_id"]:
             row.update(stage="skipped", stop_reason="LinkedIn profile not found")

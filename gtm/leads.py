@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +33,17 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+IMAGE_URL_MAX = 1000
+
+
+def image_url(value) -> str:
+    """A picture link the app may show: an http(s) URL of at most IMAGE_URL_MAX characters, else ''."""
+    url = str(value or "").strip() if isinstance(value, str) else ""
+    if len(url) > IMAGE_URL_MAX or any(c.isspace() for c in url):
+        return ""
+    return url if url.lower().startswith(("https://", "http://")) and len(url) > len("https://") else ""
+
+
 class Lead(BaseModel):
     key: str = Field(description="Stable id: '<source>:<source_id>'.")
     source: str
@@ -46,6 +57,8 @@ class Lead(BaseModel):
     company_name: str = ""
     company_domain: str = ""
     company_info: dict[str, str] = Field(default_factory=dict)
+    photo_url: str = Field(default="", description="The person's profile photo (http(s) URL), for the app.")
+    company_logo_url: str = Field(default="", description="The company's logo (http(s) URL), for the app.")
     email: str = ""
     email_source: str = ""
     verification: Verification = ""
@@ -62,6 +75,24 @@ class Lead(BaseModel):
                                   "and the plain facts the first message may use (action, topic, by).")
     updated_at: str = Field(default_factory=now)
 
+    @field_validator("photo_url", "company_logo_url", mode="before")
+    @classmethod
+    def _image(cls, value) -> str:
+        return image_url(value)
+
+    def fill_images(self, photo_url: str = "", company_logo_url: str = "") -> list[str]:
+        """Take a profile photo or company logo a source gave: only into an empty field, and only a valid
+        http(s) link (a known picture is never replaced by nothing). Returns the fields changed."""
+        changed = []
+        for field, value in (("photo_url", photo_url), ("company_logo_url", company_logo_url)):
+            url = image_url(value)
+            if url and not getattr(self, field):
+                setattr(self, field, url)
+                changed.append(field)
+        if changed:
+            self.updated_at = now()
+        return changed
+
     def reject(self, reason: str) -> None:
         self.status, self.reject_reason, self.updated_at = "rejected", reason, now()
 
@@ -74,9 +105,10 @@ class Lead(BaseModel):
         return real_name(self.last_name)
 
     def fill_identity(self, person: dict) -> list[str]:
-        """Take a data provider's answer about who this lead is (first_name, last_name, linkedin_url, title):
-        it fills what the lead does not know yet and replaces a masked surname. Returns the fields changed."""
-        changed = []
+        """Take a data provider's answer about who this lead is (first_name, last_name, linkedin_url, title,
+        photo_url, company_logo_url): it fills what the lead does not know yet and replaces a masked surname.
+        Returns the fields changed."""
+        changed = self.fill_images((person or {}).get("photo_url"), (person or {}).get("company_logo_url"))
         for field in ("first_name", "last_name", "linkedin_url", "title"):
             value = str((person or {}).get(field) or "").strip()
             if not value or masked(value):
@@ -88,6 +120,23 @@ class Lead(BaseModel):
         if changed:
             self.updated_at = now()
         return changed
+
+
+def remember_images(campaign_dir: Path, lead: Lead, photo_url: str = "", company_logo_url: str = "") -> bool:
+    """A photo or logo read along the way (a LinkedIn profile visit): put it on the lead in memory and in the
+    campaign's leads.jsonl, when the lead has none yet. Never raises: a picture must not stop outreach."""
+    try:
+        if not lead.fill_images(photo_url, company_logo_url):
+            return False
+        store = LeadStore(Path(campaign_dir))
+        leads = store.load()
+        hit = next((x for x in leads if x.key == lead.key), None)
+        if hit is not None and hit.fill_images(lead.photo_url, lead.company_logo_url):
+            store.save(leads)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not store a lead's photo: %s", str(exc)[:200])
+        return False
 
 
 def masked(name: str) -> bool:

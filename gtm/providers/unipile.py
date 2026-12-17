@@ -80,6 +80,53 @@ def public_identifier(url: str) -> str:
     return unquote(m.group(1)).strip().strip("/") if m else ""
 
 
+PHOTO_KEYS = ("profile_picture_url", "profile_picture_url_large", "picture_url", "photo_url")
+LOGO_KEYS = ("logo", "logo_url", "logo_large", "profile_picture_url", "picture_url", "company_picture_url",
+             "company_logo", "company_logo_url")
+
+
+def _first_url(*rows: Any, keys: tuple[str, ...]) -> str:
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for k in keys:
+            v = row.get(k)
+            if isinstance(v, dict):                  # some rows nest the picture as {"url": ...}
+                v = v.get("url")
+            if isinstance(v, str) and v.strip().lower().startswith(("https://", "http://")):
+                return v.strip()
+    return ""
+
+
+def profile_photo(profile: Any) -> str:
+    """A member's photo from a Unipile user, search row or post author: `profile_picture_url` (small, what a
+    list shows), else `profile_picture_url_large`. Read defensively: LinkedIn leaves it out for some members."""
+    if not isinstance(profile, dict):
+        return ""
+    return _first_url(profile, profile.get("specifics"), profile.get("author"), keys=PHOTO_KEYS)
+
+
+def company_logo(profile: Any) -> str:
+    """The current company's logo from a profile's experience entries (the job with no end date, else the
+    first), when LinkedIn gives one."""
+    if not isinstance(profile, dict):
+        return ""
+    spec = profile.get("specifics") if isinstance(profile.get("specifics"), dict) else {}
+    exp = None
+    for holder in (spec, profile):
+        for k in ("experience", "work_experience"):
+            if isinstance(holder.get(k), list):
+                exp = holder[k]
+                break
+        if exp is not None:
+            break
+    jobs = [e for e in exp or [] if isinstance(e, dict)]
+    current = next((e for e in jobs if not (e.get("ended_on") or e.get("end"))), jobs[0] if jobs else None)
+    if not current:
+        return ""
+    return _first_url(current.get("company"), current, keys=LOGO_KEYS)
+
+
 def trim_note(text: str, limit: int = INVITE_NOTE_MAX) -> str:
     """Fit an invitation note into LinkedIn's limit without cutting a word (or, when possible, a sentence)."""
     text = re.sub(r"[ \t]+", " ", (text or "").strip())
@@ -200,6 +247,16 @@ class Unipile:
                 "public_identifier": str(profile.get("public_identifier") or ""),
                 "network_distance": str(distance).upper(),
                 "pending": str(spec.get("relation_request_status") or "").upper() == "PENDING"}
+
+    @staticmethod
+    def photo(profile: dict) -> str:
+        """The member's profile photo link from a profile or search row ('' when LinkedIn gives none)."""
+        return profile_photo(profile)
+
+    @staticmethod
+    def company_logo(profile: dict) -> str:
+        """The logo of the member's current company, when the profile's experience carries one."""
+        return company_logo(profile)
 
     @staticmethod
     def visit_token(profile: dict) -> str:
