@@ -185,7 +185,17 @@ def write(client_dir: Path, at: datetime) -> dict:
     out = Path(client_dir) / "reports"
     out.mkdir(parents=True, exist_ok=True)
     (out / f"weekly-{at.date().isoformat()}.md").write_text(to_markdown(r, Path(client_dir).name))
-    (out / "weekly-latest.json").write_text(json.dumps(r, indent=2))
+    latest = out / "weekly-latest.json"
+    try:
+        old = json.loads(latest.read_text()) if latest.exists() else {}
+    except ValueError:
+        old = {}
+    if isinstance(old, dict) and old.get("period") == r.get("period"):
+        # The same week written again: keep what the app recorded about sending it to the client.
+        for k in ("emailed", "emailed_to", "emailed_at", "emailed_by", "sent_by_hand"):
+            if k in old:
+                r[k] = old[k]
+    latest.write_text(json.dumps(r, indent=2))
     return r
 
 

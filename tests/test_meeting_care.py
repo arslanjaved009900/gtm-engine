@@ -473,3 +473,19 @@ def test_weekly_report_without_linkedin_has_zeros(tmp_path):
     r = weekly.build(tmp_path, MON_NOON)
     assert r["linkedin"] == {"invites": 0, "accepted": 0, "messages": 0, "replies": 0}
     assert r["cost_per_meeting"] is None and r["meetings_booked"] == 0
+
+
+def test_weekly_rewrite_keeps_the_apps_sent_marker(tmp_path):
+    import json
+    from datetime import datetime, timezone
+    from gtm import weekly
+    at = datetime(2027, 1, 4, 9, tzinfo=timezone.utc)
+    first = weekly.write(tmp_path, at)
+    latest = tmp_path / "reports" / "weekly-latest.json"
+    data = json.loads(latest.read_text())
+    data.update(emailed=True, emailed_to="c@x.com")
+    latest.write_text(json.dumps(data))
+    again = weekly.write(tmp_path, at)
+    assert again["period"] == first["period"] and again["emailed"] is True and again["emailed_to"] == "c@x.com"
+    later = weekly.write(tmp_path, datetime(2027, 1, 11, 9, tzinfo=timezone.utc))
+    assert later["emailed"] is False
