@@ -158,6 +158,100 @@ gtm autopilot northwind --once      # one full run by hand
 
 All Phase 2 limits still apply in code: verified emails only, suppression, credit caps, the Guardian's caps and pauses (only a person lifts a Guardian pause).
 
+## Phase 4: meetings, pipeline, follow-ups and our own sender
+
+All of this is off or harmless by default: a client with no `booking` block and no `GTM_SENDER` runs exactly as in Phase 3.
+
+**Booking meetings.** Add a `booking` block to `autopilot.json`:
+
+```json
+{"booking": {"enabled": true, "calendar": "google", "calendar_id": "primary",
+             "host_timezone": "America/New_York", "working_hours": "09:00-17:00",
+             "meeting_minutes": 30, "max_meetings_per_day": 4}}
+```
+
+When a lead is interested, the Reply Handler offers three free times from the client's calendar (spread over different days, inside the lead's own working hours). When the lead picks one, the engine checks the slot is still free and books it with an invite and a Meet or Teams link. Nothing is booked for a reply flagged for a person (hostile, legal, an existing customer), and nothing is ever booked on a time the agent made up: an unknown slot, a slot taken meanwhile, or times written with no calendar connected all become a draft for a person. **Booking happens even when `reply_mode` is `draft`** (the invite goes out; the reply text stays a draft). Calendar keys are environment variables, never files: `GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`, `GOOGLE_CALENDAR_REFRESH_TOKEN`, or `MS_CALENDAR_CLIENT_ID`, `MS_CALENDAR_CLIENT_SECRET`, `MS_CALENDAR_REFRESH_TOKEN`, `MS_CALENDAR_TENANT`, `MS_CALENDAR_MAILBOX` (add `_<CLIENT>` to any of them for one client). Offers and meetings are kept in `meetings.json`.
+
+**Setting up booking for a client (pilot).**
+
+1. Create an OAuth client. Google: in Google Cloud, enable the Calendar API, create an OAuth client of type *Desktop app*, and set the consent screen to *In production* (or *Internal* for a Workspace domain; in *Testing* Google expires the refresh token after 7 days). Microsoft: register an app in Entra ID with a *Web* redirect `http://localhost:8765` and the delegated permissions `Calendars.ReadWrite`, `User.Read`, `offline_access`.
+2. On your own computer, sign in once with the account whose calendar takes the meetings:
+
+   ```bash
+   gtm calendar-connect google --client northwind
+   ```
+
+   It prints the three keys to save on the admin keys page (app.layveo.com/admin/keys). Nothing is written to disk.
+
+   The admin keys page only has fields for the `*_API_KEY` keys. Until it has more, add the other keys in Supabase (Layveo project → **Integrations → Vault → Add new secret**), named `gtm_engine_` + the key name, e.g. `gtm_engine_GOOGLE_CALENDAR_REFRESH_TOKEN_NORTHWIND`. The engine receives Vault secrets with these names (each optionally with a `_<CLIENT>` suffix): `GOOGLE_CALENDAR_CLIENT_ID`, `_CLIENT_SECRET`, `_REFRESH_TOKEN`, the `MS_CALENDAR_*` keys, `GTM_BOOKING`, `GTM_SENDER`, `MAILBOXES`, `GTM_UNSUBSCRIBE_SECRET`, `GTM_UNSUBSCRIBE_URL` (database function `gtmengine_service_secrets`).
+3. Turn booking on for that client only, with a key on the same page (or a `booking` block in `autopilot.json`, which wins when present):
+
+   ```
+   GTM_BOOKING_NORTHWIND = {"enabled": true, "calendar": "google", "host_timezone": "America/New_York", "working_hours": "09:00-17:00", "meeting_minutes": 30}
+   ```
+
+   `working_hours` may cross midnight: a host in Karachi meeting US leads uses e.g. `"18:00-02:00"`. A slot is offered only when it is inside the host's hours and the lead's own `lead_hours` (default 08:30-18:00, weekdays), so check with `gtm calendar-check` that both overlap.
+
+4. Check what the agent would offer: `gtm calendar-check northwind --lead-tz Europe/London` (with the keys in your environment).
+
+The job log masks every key whose name contains `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD` or `MAILBOXES`, and each password inside `MAILBOXES`, `MAILBOXES_<CLIENT>` and `SEED_MAILBOXES`.
+
+**After the booking** (`gtm/meetings.py`, every run). Each meeting keeps the thread it was agreed in (`thread` in `meetings.json`). About a day before (20-28 hours ahead) and again when it starts within 4 hours, the lead gets a short reminder in that thread with the time in their own time zone and the meeting link, each once (`reminders_sent`); in draft mode the reminder waits in `replies.jsonl` as a draft (`kind: "reminder"`), and cancelled or held meetings get none. A lead who asks to move the meeting is offered real free times and, when they pick one, the calendar event is moved (`status: "rescheduled"`, `rescheduled_from` kept); a lead who calls it off gets a polite answer, the event is cancelled (`cancelled_by: "lead"`) and the deal goes back to interested. Every run also reads the next 14 days of meetings back from the calendar: deleted there means cancelled (`cancelled_by: "calendar"`), moved there means the new time is kept, and a declined invite means cancelled plus a follow-up offering new times. A calendar error never stops a run.
+
+**Out of office.** When an auto-reply gives a return date (read by the Reply Handler, or by our own sender from the auto-reply), a check-in is queued for the day after in `followups.json`, and with our own sender the lead's next sequence email waits until after it.
+
+**Approving drafts, and the autonomy ladder** (`gtm/approvals.py`). When a person approves a draft in the app (status `approved`, with `approved_text` and `approved_unchanged`), the next run sends it in the lead's thread and marks it `sent` (or `send_failed` with `send_error`). Approvals are counted in `autonomy.json`. After 20 drafts approved without a change, with under 20% of approvals edited, the Reply Handler switches from drafts to sending on its own (`reply_auto_promote`, on by default; written to `autopilot.json`, so a person can switch it back) and Nova tells the client in the chat. Replies the Reply Handler marks sensitive (pricing, legal, hostile, an existing customer, unsure) always wait for a person. Other channels plug in with `register_channel_sender("linkedin", fn)`.
+
+**Weekly report** (`gtm/weekly.py`). Every Monday (or 7 days after the last one) Nova writes `reports/weekly-<date>.md` and `reports/weekly-latest.json`: meetings booked, held and no-shows, replies, spend and cost per meeting, results by campaign, LinkedIn numbers when the channel is used, and highlights. She posts a short summary in the team chat; the app shows and emails the report (`"emailed": false` until it has). The Performance Analyst also judges campaigns on meetings and cost per meeting first, with replies as the earlier signal.
+
+**Pipeline.** Every reply moves the lead's deal in `crm/deals.json` (contacted, replied, interested, nurture, meeting booked, meeting held, qualified, won, lost; forward only). After a meeting ends the engine asks a person once how it went:
+
+```bash
+gtm pipeline northwind                                   # deals by stage, next actions due
+gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancelled
+```
+
+**Results report.** `gtm report northwind --days 7 --tz America/New_York` writes `reports/results-<date>.md` and `.json`: meetings booked, held and no-shows, replies and positive replies by campaign, meetings coming up, the pipeline, drafts waiting for a person, follow-ups due, and the questions the knowledge centre could not answer. It reads only the client folder, so it needs no keys.
+
+**Follow-ups** (`"follow_ups": true`, the default). A "not now" gets a check-in on the date the lead gave; a no-show gets a reschedule note; a referral ("talk to Sam, sam@acme.com") becomes a new lead, checked against suppression and existing leads and verified at once, so the live campaign picks it up even when its list is full (a stopped campaign hands it to a person). Follow-ups are written by the `follow_up` skill and obey `reply_mode` like replies do. They are kept in `followups.json`.
+
+**Knowledge centre.** Put the client's own documents as `.md` or `.txt` files in `knowledge/` in the client folder: FAQ, pricing rules, security answers, integrations, case studies. For each reply the Reply Handler gets the few most relevant passages (BM25 search, no outside service) next to the business brain, and answers only from those two. A question neither covers becomes a draft for a person and is added once to `knowledge/unanswered.md`; when the client writes the answer into any file there, every later lead gets it.
+
+**Our own sender** (instead of Instantly). Set `GTM_SENDER=native` (or `GTM_SENDER_<CLIENT>=native`) and give the inboxes as JSON in `MAILBOXES` (or `MAILBOXES_<CLIENT>`):
+
+```json
+[{"email": "dana@getnorthwind.com", "name": "Dana Reyes", "password": "...",
+  "smtp_host": "smtp.gmail.com", "smtp_port": 465, "imap_host": "imap.gmail.com",
+  "daily_limit": 25, "warmup_score": 92}]
+```
+
+It sends over SMTP and reads replies, bounces and out-of-office mail over IMAP. It keeps the campaign's days and hours in the lead's time zone, the campaign total and each inbox's daily limit, 9 to 15 minutes between emails from one inbox, and one campaign per person. Follow-ups go in the same thread; a reply stops the sequence. `GTM_UNSUBSCRIBE_URL` adds a one-click unsubscribe link (otherwise a mailto), signed with `GTM_UNSUBSCRIBE_SECRET`. Daily limits count the last 24 hours, and the worker and the autopilot take a file lock before changing campaign state. Instantly (or Treg) is still needed to verify emails. Warmup is not included: warm inboxes with a partner first.
+
+**Mailbox health.** Each mailbox has a `status` in `native/mailboxes.json`: `active`; `resting` for 72 hours when its own bounce rate reaches the Guardian's halve threshold (2%, judged after 50 sends) or a placement test finds it in spam; `suspended` after 3 sign-in failures in a row (fix the password; it is tried again once a day). Leads waiting for their first email move from a resting mailbox to the others; every pending lead moves off a suspended one. New leads go to the active mailbox with the fewest leads waiting. The autopilot tells a person when fewer than 2 mailboxes are healthy or there is less than 10% spare sending capacity.
+
+**Inbox placement tests.** Save seed inboxes you control (at Gmail, Outlook and others) as `SEED_MAILBOXES`, a JSON list in the same shape as `MAILBOXES`. `gtm placement-test northwind` sends one short, neutral email from each mailbox to every seed with a unique token in the subject; run it again after about 10 minutes (or use `--wait 10`) to look for each one in the inbox and the spam folder (`[Gmail]/Spam`, `Junk Email`, `Junk`, `Spam`). Results go to `native/placement.json`; a mailbox that lands in spam rests. The autopilot runs a test every week and before a campaign's first launch; with no seeds it warns and sending goes ahead.
+
+The native sender keeps its state in the client folder (`native/`), so it needs **one long-running host** where that folder lives, running both the worker and the hourly autopilot:
+
+```bash
+gtm send-worker northwind                 # loop: read replies, send what is due, every 60s
+gtm send-worker northwind --once          # one pass
+```
+
+The hourly GitHub Actions job alone cannot run it, because the worker has to run every minute against the same folder.
+
+## LinkedIn (Unipile)
+
+LinkedIn runs next to the emails, per campaign, through one Unipile workspace for the whole platform.
+
+- **Key:** `UNIPILE_API_KEY` on the admin keys page (Unipile API v2, fixed base `https://api.unipile.com/v2`; no DSN). Without it the run report says so and LinkedIn waits.
+- **Accounts:** clients connect one or more LinkedIn accounts on the LinkedIn page of the app (Unipile's hosted sign-in). The app writes `linkedin/accounts.json` with each account's daily limits, time zone, working hours and on/off switch; `gtm linkedin-check <client>` lists them with their Unipile status (names and statuses only).
+- **Per campaign:** `campaigns/<c>/channels.json` (written by the app; the Campaign Strategist may propose `email+linkedin` for a new campaign when the client has an account, and writes the file only if it does not exist). Missing file = email only. With LinkedIn on, the Copywriter also writes `linkedin_copy.json` (invitation note up to 300 characters, no links; first message; one follow-up), checked in code like the emails; it is sent only once approved (by a person in the app, or by the autopilot Reviewer on auto when the checks pass and the emails are approved).
+- **Sequence:** invitation `invite_after_days` after the first email (as soon as the lead is ready when the campaign is LinkedIn only), first message `message_after_accept_days` after they accept (at once if already connected), one follow-up `followup_after_days` later. Leads without a LinkedIn URL are skipped. Leads are spread over the campaign's accounts and stay on theirs.
+- **Limits in code:** at most 25 invitations and 50 messages per account per day (the account's own settings can only lower that), only in its working hours Monday to Friday in its time zone, a share of the day per hourly run with random gaps, and 48 hours of rest whenever LinkedIn pushes back (LinkedIn's invitation limit, `403 provider/usage_limit_reached`, pauses only invitations). Unipile's own rate limiter (`429 api/too_many_requests`) just ends that account's work for the run; a person who handled an invitation in the past 3 weeks (`422`) is skipped. A disconnected account waits for the client to reconnect it.
+- **Replies:** LinkedIn messages go through the Reply Handler (`replies.jsonl` rows with `"channel": "linkedin"`), so knowledge answers, booking, the pipeline and follow-ups work as for email. Answers go back in the same chat (send mode) or wait as drafts; drafts approved in the app are sent into the same chat (by the approvals sender, `gtm/approvals.py`, when present; otherwise by the LinkedIn step). A reply on any channel stops the lead's LinkedIn steps, a LinkedIn reply stops its emails, unsubscribes stop everything, and a message the account owner typed by hand stops the lead.
+- State: `linkedin/state.json` (accounts: status, today's counts) and `campaigns/<c>/linkedin_state.json` (leads: stage and timestamps). The results report adds `linkedin: {invites, accepted, messages, replies}`.
+
 ## Lead source without Apollo
 
 With no Apollo key (or `GTM_PEOPLE_SOURCE=treg`), the List Builder searches people through Treg's routed `treg.people.search` (27 providers, cheapest first; `gtm/providers/treg_search.py`). Each call asks for 25 rows and is capped at `GTM_TREG_SEARCH_MAX_COST` (default $0.50) with `X-Treg-Route-Max-Cost`. It runs one location of the campaign target at a time, and keeps Treg's page cursor in `treg_cursors.json` in the client folder so the next run continues. Emails still come from `treg.people.email.find` under the cost rule below, and are verified before anyone is emailed. Treg spend is recorded per job next to Claude's.

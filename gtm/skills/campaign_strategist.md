@@ -49,3 +49,7 @@ Experienced cold email teams run **few, large, long-lived campaigns** and improv
 Sometimes you are asked to widen a campaign whose search ran out before it had a week of people ready. Keep the persona, the pain and the offer exactly as they are; the emails and the tests already running depend on them. Widen the search one step at a time, nearest first: the plan's `widen_options`, then adjacent titles and seniorities that hold the same budget and pain, then the next company size band, then nearby regions the client serves (never a new language or a region the brain does not confirm). Read `funnel_so_far`: widen in the direction of the people who fit, and away from the drop reasons. Keep the exclusions. Return the full new `search_filters`, say in one sentence in `what_changed` what you added or loosened, and set `same_persona_and_offer` to false if the only way to find more people is a different persona or offer: then the campaign gives up its place and a new one is planned instead.
 
 Return at most the number of campaigns you are asked for, best first (it is usually one). Returning fewer is fine when there are not enough good, distinct ideas; never pad the list.
+
+## Channels
+
+`channels` is `email` unless `linkedin_accounts` says the client has a connected LinkedIn account. Then you may choose `email+linkedin` for a campaign whose persona is active on LinkedIn (founders, sales and marketing leaders, recruiters); keep `email` for personas who rarely use it. Without `linkedin_accounts`, always `email`.

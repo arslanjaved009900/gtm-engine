@@ -363,6 +363,208 @@ def _autopilot(args, settings: Settings):
     return Autopilot(pipe, load_settings(store), built.missing)
 
 
+def cmd_pipeline(args, settings: Settings) -> None:
+    """Deals by stage and the next actions that are due."""
+    from gtm.crm import Pipeline as Deals
+    deals = Deals(settings.data_dir / args.client)
+    summary = deals.summary()
+    print(f"{summary['deals']} deals; meetings booked in 7 days: {summary['meetings_booked_7d']}, "
+          f"held: {summary['meetings_held_7d']}")
+    for stage, n in summary["by_stage"].items():
+        if n:
+            print(f"  {stage:15} {n}")
+    for d in sorted(deals.due(), key=lambda d: d["next_action_at"]):
+        print(f"  due {d['next_action_at']}  {d['email']:35} {d['next_action']} ({d['owner']})")
+
+
+def cmd_report(args, settings: Settings) -> None:
+    """Results for the last N days, measured in meetings: reports/results-<date>.md and .json."""
+    from gtm.report import write
+    path = write(settings.data_dir / args.client, days=args.days, tz=args.tz)
+    print(path.read_text())
+    print(f"Saved to {path}")
+
+
+def cmd_calendar_connect(args, settings: Settings) -> None:
+    """Sign in to the host's calendar once, on your own computer, and print the refresh token to save
+    on the admin keys page. Nothing is written to disk."""
+    import getpass
+    import http.server
+    import secrets as _secrets
+    import webbrowser
+    from urllib.parse import parse_qs, urlparse
+
+    from gtm.booking import connect_url, exchange_code
+    client_id = args.client_id or input("OAuth client ID: ").strip()
+    client_secret = getpass.getpass("OAuth client secret (hidden): ").strip()
+    host = "127.0.0.1" if args.provider == "google" else "localhost"
+    redirect = f"http://{host}:{args.port}"
+    state = _secrets.token_urlsafe(16)
+    got: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            q = parse_qs(urlparse(self.path).query)
+            if "code" not in q and "error" not in q:
+                self.send_response(404)
+                self.end_headers()
+                return
+            got.update({k: v[0] for k, v in q.items()})
+            ok = got.get("state") == state and "code" in got
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(("Signed in. You can close this tab and go back to the terminal." if ok
+                              else "Sign-in did not complete. Go back to the terminal.").encode())
+
+        def log_message(self, *a):
+            pass
+
+    url = connect_url(args.provider, client_id, redirect, state, tenant=args.tenant)
+    print(f"Open this page and sign in with the calendar the meetings go on:\n\n{url}\n")
+    webbrowser.open(url)
+    with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
+        while not got:
+            server.handle_request()
+    if got.get("state") != state:
+        raise SystemExit("The sign-in answer did not match this request; run the command again.")
+    if "error" in got:
+        raise SystemExit(f"Sign-in refused: {got.get('error')}: {got.get('error_description', '')}")
+    token = exchange_code(args.provider, client_id, client_secret, got["code"], redirect, tenant=args.tenant)
+    prefix = "GOOGLE_CALENDAR" if args.provider == "google" else "MS_CALENDAR"
+    suffix = f"_{args.client.upper().replace('-', '_')}" if args.client else ""
+    print("Save these on the admin keys page (app.layveo.com/admin/keys):\n")
+    print(f"  {prefix}_CLIENT_ID{suffix}      = {client_id}")
+    print(f"  {prefix}_CLIENT_SECRET{suffix}  = (the secret you just typed)")
+    print(f"  {prefix}_REFRESH_TOKEN{suffix}  = {token}")
+    if args.provider == "microsoft" and args.tenant != "common":
+        print(f"  MS_CALENDAR_TENANT{suffix}     = {args.tenant}")
+
+
+def cmd_calendar_check(args, settings: Settings) -> None:
+    """Read the client's calendar with the saved keys and show the times the agent would offer."""
+    from datetime import datetime, timedelta, timezone
+
+    from gtm.autopilot import load_settings
+    from gtm.booking import calendar_from_env, find_slots
+    store = ClientStore(settings.data_dir, args.client)
+    rules = load_settings(store).booking
+    cal = calendar_from_env(rules, args.client)
+    if cal is None:
+        raise SystemExit(f"No {rules.calendar} calendar keys for {args.client}: run `gtm calendar-connect`.")
+    now_at = datetime.now(timezone.utc)
+    busy = cal.busy(now_at, now_at + timedelta(days=rules.days_ahead + 1))
+    print(f"Booking is {'ON' if rules.enabled else 'OFF'} for {args.client} ({rules.calendar}, "
+          f"{rules.host_timezone}, {rules.working_hours}). {len(busy)} busy blocks in the next "
+          f"{rules.days_ahead} days.")
+    minutes = rules.meeting_minutes or 30
+    for s in find_slots(busy, rules, now_at=now_at, minutes=minutes, lead_tz=args.lead_tz, count=args.count):
+        print(f"  {s.label(args.lead_tz or rules.host_timezone)}  ({s.id})")
+
+
+def cmd_linkedin_check(args, settings: Settings) -> None:
+    """The client's LinkedIn accounts and their status in Unipile (names and statuses only)."""
+    from gtm.linkedin import AccountBook, accounts
+    from gtm.providers.unipile import Unipile, UnipileError
+    store = _store(settings, args.client)
+    accts = accounts(store.dir)
+    if not accts:
+        sys.exit("No LinkedIn account connected for this client yet: connect one on the LinkedIn page.")
+    client = Unipile.from_env(args.client)
+    if client is None:
+        sys.exit("Set UNIPILE_API_KEY on the admin keys page first.")
+    engine = AccountBook(store.dir).data
+    for a in accts:
+        try:
+            status = Unipile.account_status(client.account(a["account_id"]))
+        except UnipileError as exc:
+            status = f"error: {str(exc)[:120]}"
+        local = (engine.get(a["account_id"]) or {}).get("status", "not used yet")
+        print(f"{a['name']}: {status} in Unipile; engine: {local}; "
+              f"{'enabled' if a['enabled'] else 'disabled'}, {a['daily_invites']} invites and "
+              f"{a['daily_messages']} messages a day, {a['working_hours']} {a['timezone']}")
+
+
+def cmd_meeting(args, settings: Settings) -> None:
+    """A person records how a booked meeting went: held, no-show or cancelled."""
+    from datetime import datetime, timezone
+
+    from gtm.booking import MeetingBook
+    from gtm.crm import Pipeline as Deals
+    from gtm.followups import FollowUps
+    client_dir = settings.data_dir / args.client
+    book, deals = MeetingBook(client_dir), Deals(client_dir)
+    m = next((m for m in reversed(book.meetings) if m["email"] == args.email.lower()), None)
+    if m is None:
+        raise SystemExit(f"No meeting booked with {args.email}.")
+    m.update(status=args.outcome, outcome_by=args.by, outcome_at=datetime.now(timezone.utc).isoformat(),
+             **({"cancelled_by": "person", "cancelled_at": datetime.now(timezone.utc).isoformat()}
+                if args.outcome == "cancelled" else {}))
+    book.save()
+    if args.outcome == "held":
+        deals.move(args.email, "meeting_held", f"held, recorded by {args.by}")
+        deals.set_next(args.email, "qualify the deal and plan the next step", None, owner="you")
+    elif args.outcome == "no-show":
+        deals.move(args.email, "interested", f"no-show, recorded by {args.by}", force=True)
+        FollowUps(client_dir).schedule(email=args.email, campaign=m.get("campaign", ""), days=0, kind="no_show",
+                                       reason=f"missed the meeting on {m['start']}")
+    else:
+        deals.move(args.email, "interested", f"cancelled, recorded by {args.by}", force=True)
+    print(f"{args.email}: {args.outcome}")
+
+
+def cmd_send_worker(args, settings: Settings) -> None:
+    """Our own sender: read replies and bounces, then send what is due, every --interval seconds."""
+    import time as _time
+
+    from gtm.providers.factory import native_sender
+    sender = native_sender(args.client, settings)
+    if sender is None:
+        raise SystemExit(f"Set MAILBOXES_{args.client.upper().replace('-', '_')} (a JSON list of mailboxes).")
+    while True:
+        counts = sender.tick()
+        logging.getLogger("gtm.send_worker").info("send-worker %s: %s", args.client, counts)
+        if args.once:
+            print(counts)
+            return
+        _time.sleep(args.interval)
+
+
+def cmd_placement_test(args, settings: Settings) -> None:
+    """Inbox placement test for our own sender: send a test from each mailbox to the seed inboxes, then
+    (a few minutes later, or with --wait) check where each one landed. Mailboxes in spam rest 72 hours."""
+    import time as _time
+
+    from gtm import placement
+    from gtm.providers.factory import native_sender
+    sender = native_sender(args.client, settings)
+    if sender is None:
+        raise SystemExit(f"Set MAILBOXES_{args.client.upper().replace('-', '_')} (a JSON list of mailboxes).")
+    seeds = placement.load_seeds(args.client)
+    if not seeds:
+        raise SystemExit("Set SEED_MAILBOXES (a JSON list of seed inboxes, the same shape as MAILBOXES).")
+    did, details = placement.step(sender, seeds, force_send=args.send)
+    if did == "sent" and args.wait:
+        print(f"Sent tests from {len(details['tests'])} mailboxes; checking in {args.wait} minutes.")
+        _time.sleep(args.wait * 60)
+        did, details = "checked", placement.check_tests(sender, seeds)
+    if did == "sent":
+        print(f"Sent tests from {len(details['tests'])} mailboxes to {len(seeds)} seeds. Run this again in "
+              f"{placement.CHECK_AFTER_MINUTES} minutes to see where they landed.")
+    elif did == "waiting":
+        print(f"Tests were sent less than {placement.CHECK_AFTER_MINUTES} minutes ago; run this again shortly.")
+    elif did == "checked":
+        for mailbox, result in sorted(details.items()):
+            print(f"  {mailbox:40} {result}")
+        left = placement.pending(sender).get("tests") or {}
+        if left:
+            print(f"{len(left)} tests have not arrived yet; run this again later.")
+    else:
+        print("A test ran in the last 7 days; use --send to run one now.")
+        for mailbox, r in sorted(placement.results(sender).items()):
+            print(f"  {mailbox:40} {r.get('result', '')} ({r.get('tested_at', '')})")
+
+
 def cmd_plan(args, settings: Settings) -> None:
     ap = _autopilot(args, settings)
     ap.cfg = ap.cfg.model_copy(update={"enabled": True, "max_active_campaigns": len(ap.active()) + args.count})
@@ -495,6 +697,30 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("client")
     s.add_argument("--once", action="store_true", help="Run even if autopilot.json has enabled: false.")
     s.set_defaults(func=cmd_autopilot)
+    s = sub.add_parser("send-worker", help="Native sender: send due emails and read replies, in a loop.")
+    s.add_argument("client"); s.add_argument("--once", action="store_true")
+    s.add_argument("--interval", type=int, default=60); s.set_defaults(func=cmd_send_worker)
+    s = sub.add_parser("placement-test", help="Native sender: inbox placement test against the seed inboxes.")
+    s.add_argument("client"); s.add_argument("--send", action="store_true", help="Start a new test now.")
+    s.add_argument("--wait", type=int, default=0, help="Minutes to wait after sending, then check.")
+    s.set_defaults(func=cmd_placement_test)
+    s = sub.add_parser("pipeline", help="Deals by stage and the next actions due.")
+    s.add_argument("client"); s.set_defaults(func=cmd_pipeline)
+    s = sub.add_parser("report", help="Results for the last N days: meetings, replies, pipeline.")
+    s.add_argument("client"); s.add_argument("--days", type=int, default=7)
+    s.add_argument("--tz", default="UTC"); s.set_defaults(func=cmd_report)
+    s = sub.add_parser("calendar-connect", help="Sign in to the host's calendar once and print the keys.")
+    s.add_argument("provider", choices=["google", "microsoft"]); s.add_argument("--client", default="")
+    s.add_argument("--client-id", default=""); s.add_argument("--tenant", default="common")
+    s.add_argument("--port", type=int, default=8765); s.set_defaults(func=cmd_calendar_connect)
+    s = sub.add_parser("calendar-check", help="Show the free times the agent would offer for a client.")
+    s.add_argument("client"); s.add_argument("--lead-tz", default=None)
+    s.add_argument("--count", type=int, default=6); s.set_defaults(func=cmd_calendar_check)
+    s = sub.add_parser("linkedin-check", help="List the client's LinkedIn accounts and their Unipile status.")
+    s.add_argument("client"); s.set_defaults(func=cmd_linkedin_check)
+    s = sub.add_parser("meeting", help="Record how a booked meeting went.")
+    s.add_argument("client"); s.add_argument("email"); s.add_argument("outcome", choices=["held", "no-show", "cancelled"])
+    s.add_argument("--by", required=True); s.set_defaults(func=cmd_meeting)
     s = sub.add_parser("approve", help="Approve the latest version of a document (gates G1/G2).")
     s.add_argument("client"); s.add_argument("doc", choices=DOCS)
     s.add_argument("--campaign"); s.add_argument("--by", required=True)

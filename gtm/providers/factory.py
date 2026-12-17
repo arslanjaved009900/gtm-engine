@@ -3,6 +3,7 @@ the step that needs it reports what to add, and every other step keeps going."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from gtm.config import Settings, secret
@@ -19,6 +20,21 @@ def optional_secret(name: str, client: str) -> str | None:
 class Built:
     providers: object                      # gtm.pipeline.Providers
     missing: list[str] = field(default_factory=list)
+
+
+def sender_mode(client: str) -> str:
+    """'instantly' (default) or 'native' (our own SMTP/IMAP sender), per client via GTM_SENDER_<CLIENT>."""
+    return (optional_secret("GTM_SENDER", client) or "instantly").strip().lower()
+
+
+def native_sender(client: str, settings: Settings):
+    """The client's own sender, or None when MAILBOXES is not set."""
+    from gtm.providers.native import NativeSender, mailboxes_from_json
+    raw = optional_secret("MAILBOXES", client)
+    if not raw:
+        return None
+    return NativeSender(settings.data_dir / client / "native", mailboxes_from_json(raw),
+                        unsubscribe_url=os.environ.get("GTM_UNSUBSCRIBE_URL", ""))
 
 
 def build_providers(client: str, settings: Settings, *, strict: bool = False) -> Built:
@@ -58,5 +74,10 @@ def build_providers(client: str, settings: Settings, *, strict: bool = False) ->
     if treg_key:
         from gtm.providers.treg_company import TregCompanyData
         companies = TregCompanyData(treg, settings.data_dir / client / "company_facts.json", jobs=settings.company_jobs)
-    return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=instantly,
+    sender = instantly
+    if sender_mode(client) == "native":            # our own sender; Instantly still verifies emails
+        sender = native_sender(client, settings)
+        if sender is None:
+            missing.append("MAILBOXES")
+    return Built(Providers(source=source, enrichers=enrichers, verifier=instantly, sender=sender,
                            companies=companies), missing)
