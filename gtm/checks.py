@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from gtm.schemas import BusinessBrain, CampaignBrief, CritiqueIssue, EmailStep, Sequence
+from gtm.schemas import BusinessBrain, CampaignBrief, CritiqueIssue, EmailStep, LinkedInCopy, Sequence
 
 STANDARD_VARIABLES = {"first_name", "last_name", "company_name", "title", "sender_first_name"}
 VAR_RE = re.compile(r"{{\s*([a-zA-Z0-9_]+)\s*}}")
@@ -121,3 +121,64 @@ def check_sequence(seq: Sequence, *, brain: BusinessBrain, brief: CampaignBrief
             results[(variant.variant_id, step.step)] = check_email(
                 step, brain=brain, brief=brief, allowed_vars=allowed)
     return results
+
+
+# LinkedIn limits. The invitation note is LinkedIn's own 300-character cap, counted with the placeholders
+# filled in; messages are kept short so they read like a person typed them.
+LINKEDIN_NOTE_MAX = 300
+LINKEDIN_MESSAGE_MAX = 600
+LINKEDIN_FOLLOWUP_MAX = 450
+TYPICAL_VALUE = "Alexandra"               # stand-in length for a placeholder with no example
+
+
+def expand(template: str, examples: dict[str, str]) -> str:
+    """The text with each {{variable}} replaced by its example (or a typical name), to measure length."""
+    return VAR_RE.sub(lambda m: examples.get(m.group(1), TYPICAL_VALUE), template)
+
+
+def check_linkedin(copy: LinkedInCopy, *, brain: BusinessBrain, seq: Sequence | None = None) -> list[CritiqueIssue]:
+    """Code checks for the LinkedIn steps: length caps, no links in the invitation, known placeholders,
+    and the same proof and claim rules as the emails."""
+    issues: list[CritiqueIssue] = []
+    pvars = seq.personalization_variables if seq else []
+    allowed = STANDARD_VARIABLES | {"sender_company"} | {v.name for v in pvars}
+    examples = {v.name: v.example for v in pvars}
+    fields = (("invite_note", copy.invite_note, LINKEDIN_NOTE_MAX), ("message_1", copy.message_1, LINKEDIN_MESSAGE_MAX),
+              ("message_2", copy.message_2, LINKEDIN_FOLLOWUP_MAX))
+    if not copy.message_1.strip():
+        issues.append(_issue("block", "linkedin-empty", "message_1 is empty.", "Write the first message."))
+    for name, text, limit in fields:
+        if not text.strip():
+            continue
+        n = len(expand(text, examples))
+        if n > limit:
+            issues.append(_issue("block", "linkedin-length", f"{name} is {n} characters with the placeholders "
+                                 f"filled in; the limit is {limit}.", f"Cut {name} under {limit} characters."))
+        if name == "invite_note" and URL_RE.search(text):
+            issues.append(_issue("block", "links", "The invitation note contains a link.",
+                                 "Remove the link; LinkedIn notes with links get flagged."))
+        if re.search(r"\*\*|^\s*[-*•]\s", text, re.M):
+            issues.append(_issue("warn", "formatting", f"{name} uses markdown or bullets.", "Use plain sentences."))
+        for phrase in BANNED_PHRASES:
+            if _contains(text, phrase):
+                issues.append(_issue("warn", "banned-phrase", f"{name} uses '{phrase}'.", "Rewrite in plain words."))
+        for var in sorted(set(VAR_RE.findall(text))):
+            if var not in allowed:
+                issues.append(_issue("block", "unknown-variable", f"{name}: placeholder {{{{{var}}}}} is not defined.",
+                                     "Use a placeholder the emails define."))
+    text = "\n".join(t for _, t, _ in fields)
+    proof_ids = {p.id for p in brain.proof_points}
+    for claim in copy.claims:
+        if claim.proof_id not in proof_ids:
+            issues.append(_issue("block", "unsupported-claim",
+                                 f"Claim '{claim.text}' cites unknown proof id '{claim.proof_id}'.",
+                                 "Cite a real proof id or remove the claim."))
+    for p in brain.proof_points:
+        name = p.customer.lower()
+        if not p.can_name_customer and name not in {"", "anonymous", "unknown"} and _contains(text, name):
+            issues.append(_issue("block", "unnamed-customer", f"Names '{name}', which may not be named.",
+                                 "Describe the customer instead."))
+    for forbidden in brain.forbidden_claims:
+        if forbidden.strip() and _contains(text, forbidden.strip()):
+            issues.append(_issue("block", "forbidden-claim", f"Contains forbidden claim '{forbidden}'.", "Remove it."))
+    return issues

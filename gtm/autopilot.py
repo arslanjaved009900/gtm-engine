@@ -412,8 +412,8 @@ class Autopilot:
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.chat, self.replies, self.follow_ups, self.meetings, self.guard, self.analyze,
-                         self.plan, self.advance_all, self.plan):
+            for step in (self.chat, self.replies, self.linkedin, self.follow_ups, self.meetings, self.guard,
+                         self.analyze, self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:
@@ -511,6 +511,12 @@ class Autopilot:
                                 self.report.waiting.append(
                                     f"the client to answer in knowledge/unanswered.md: {d.unanswered_question.strip()}")
                         f.write(json.dumps(row) + "\n")
+
+    # ------------------------------------------------------------------ 1a. LinkedIn
+    def linkedin(self) -> None:
+        """LinkedIn invitations, messages and replies through Unipile (see gtm/linkedin.py)."""
+        from gtm.linkedin import run_linkedin
+        run_linkedin(self)
 
     # ------------------------------------------------------------------ 1b. calendar
     def _calendar(self):
@@ -926,6 +932,7 @@ class Autopilot:
                              "retired": cs.retired, "verdict": cs.verdict, "stop_reason": cs.stop_reason,
                              "segment_check": cs.scout,
                              "funnel": funnel(self.store.dir / "campaigns" / n)})
+        from gtm import linkedin
         pools = lead_pools(self.store.dir)
         source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
         said = self.state.get("chat_guidance", [])
@@ -934,7 +941,8 @@ class Autopilot:
         plan = plan_campaigns(self.pipe.llm, self.pipe.settings, self.store.load("brain", BusinessBrain),
                               self.store.load("general_icp", GeneralICP), existing=existing,
                               learnings=self.state.get("learnings", []), how_many=open_slots,
-                              guidance=guidance.strip(), lead_pools=pools, lead_source=source)
+                              guidance=guidance.strip(), lead_pools=pools, lead_source=source,
+                              linkedin=linkedin.available(self.store.dir))
         pool_ids = {p["pool_id"] for p in pools}
         self._archive("plans", plan)
         taken = set(self.campaigns())
@@ -960,6 +968,8 @@ class Autopilot:
                 {**brief.model_dump(), "planned_by": ACTOR, "risks": pc.risks,
                  "campaign_type": pc.campaign_type, "from_pool": from_pool}, indent=2))
             self._put(slug, CampaignState(stage="planned"))
+            if linkedin.plan_channels(self.store.dir, slug, pc.channels):
+                self.report.actions.append(f"{slug}: email and LinkedIn")
             taken.add(slug)
             seeded = seed_from_pool(self.store.dir, from_pool, slug) if from_pool else 0
             pool_ids.discard(from_pool)            # one campaign per pool
@@ -1209,6 +1219,10 @@ class Autopilot:
         told = "operator" in cs.go
         if not self._may("operator", cs):
             return self._hold("operator", cs)
+        from gtm.linkedin import email_enabled
+        if not email_enabled(self.store.dir / "campaigns" / name):   # LinkedIn only: gtm/linkedin.py sends
+            cs.stage = "linkedin_only"
+            return None
         if self._sender() is None:
             self._wait(cs, "an Instantly API key on the GTM Engine page to launch")
             return None

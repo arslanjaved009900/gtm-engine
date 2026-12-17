@@ -15,7 +15,7 @@ import logging
 from dataclasses import dataclass, field
 
 from gtm import activity
-from gtm.agents.copywriter import write_sequence
+from gtm.agents.copywriter import write_linkedin, write_sequence
 from gtm.agents.critic import Verdict, critique_sequence, judge
 from gtm.agents.icp import build_campaign_icp, build_general_icp
 from gtm.agents.intake import build_brain, research_website
@@ -144,7 +144,33 @@ class Pipeline:
                 break
         seq_v = self.store.save("sequence", seq, campaign=campaign)
         crit_v = self.store.save("critique", critique, campaign=campaign)
+        from gtm import linkedin
+        if linkedin.linkedin_enabled(self.store.dir / "campaigns" / campaign) and \
+                (feedback.strip() or not linkedin.copy_approved(self.store.dir / "campaigns" / campaign)):
+            try:                               # the emails stand even if the LinkedIn steps fail
+                self.write_linkedin_copy(campaign, feedback=feedback, seq=seq)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("LinkedIn copy for %s failed: %s", campaign, exc)
         return CopyResult(seq_v, crit_v, rounds, verdict)
+
+    def write_linkedin_copy(self, campaign: str, feedback: str = "", seq: Sequence | None = None) -> list:
+        """Copywriter: the LinkedIn invitation note and messages (campaigns/<c>/linkedin_copy.json), checked
+        in code and revised until no blocking problem is left. Returns the problems still open."""
+        from gtm import linkedin
+        from gtm.checks import check_linkedin
+        activity.step("copywriter", "Writing the LinkedIn messages", campaign)
+        brain = self.store.load("brain", BusinessBrain)
+        cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
+        seq = seq or self.store.load("sequence", Sequence, campaign=campaign)
+        copy, issues = None, None
+        for _ in range(self.settings.max_revision_rounds + 1):
+            copy = write_linkedin(self.llm, self.settings, brain, cicp, brief, seq, previous=copy, issues=issues)
+            issues = check_linkedin(copy, brain=brain, seq=seq)
+            if not any(i.severity == "block" for i in issues):
+                break
+        linkedin.save_copy(self.store.dir / "campaigns" / campaign, copy, issues)
+        return issues
 
     # ======================================================================
     # Phase 2: lists and launch
