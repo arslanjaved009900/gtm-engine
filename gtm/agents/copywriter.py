@@ -122,8 +122,9 @@ def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
 
 class PersonalMessage(BaseModel):
     """One LinkedIn message for one lead. Plain text the account can send as-is."""
-    text: str = Field(description="The message. Plain sentences, no markdown, no links, no subject line. "
-                                  "Under 500 characters. One easy ask.")
+    text: str = Field(description="The message for this one person. Plain sentences, no markdown, no links, "
+                                  "no sign-off. A connection note is under 200 characters and makes no pitch. "
+                                  "A first message is 40 to 90 words. A follow-up is under 60 words. One easy ask.")
 
 
 def write_personal_linkedin(llm: LLM, settings: Settings, *, brain: BusinessBrain, icp: dict, brief: dict,
@@ -138,11 +139,13 @@ def write_personal_linkedin(llm: LLM, settings: Settings, *, brain: BusinessBrai
         block("campaign", brief or {}),
         block("this_person", lead),
         block("what_this_step_should_do", step_brief or "A short first message and one easy ask."),
-        "Follow-up." if follow_up else "This is the first LinkedIn message to them.",
+        "Follow-up: a new point, shorter than the message already sent." if follow_up
+        else "This is the first LinkedIn message to them.",
     ]
     if earlier:
         parts.append(block("message_already_sent", earlier))
-    parts.append("Write the message now. Use only the facts above. Do not invent numbers, quotes, funding or a meeting.")
+    parts.append("This is one message for one person. Follow that section of your instructions. "
+                 "Write it now, from the facts above only. Do not invent numbers, quotes, funding or a meeting.")
     text = llm.structured(system=skill("linkedin_copywriter"), prompt="\n\n".join(parts),
                           schema=PersonalMessage, effort=settings.effort["copywriter"]).text
     return _plain(text)
@@ -150,9 +153,11 @@ def write_personal_linkedin(llm: LLM, settings: Settings, *, brain: BusinessBrai
 
 class PersonalEmail(BaseModel):
     """One email for one lead. Subject and body the mailbox can send as-is."""
-    subject: str = Field(description="One short subject line. No Re:, no quotes, no links. "
+    subject: str = Field(description="2 to 4 words, lowercase or sentence case. No Re:, no quotes, no links. "
                                      "Empty when this is a follow-up that should stay in the same thread.")
-    body: str = Field(description="The email. Plain sentences, no markdown, no links. Under 150 words. One easy ask.")
+    body: str = Field(description="The email for this one person. Plain sentences, blank lines between short "
+                                  "paragraphs, no markdown, no links, no sign-off. A first email stays under 100 "
+                                  "words. A follow-up stays under 50 and adds a new point. One easy ask.")
 
 
 def write_personal_email(llm: LLM, settings: Settings, *, brain: BusinessBrain, icp: dict, brief: dict,
@@ -167,11 +172,13 @@ def write_personal_email(llm: LLM, settings: Settings, *, brain: BusinessBrain, 
         block("campaign", brief or {}),
         block("this_person", lead),
         block("what_this_step_should_do", step_brief or "A short email and one easy ask."),
-        "Follow-up in the same thread." if follow_up else "This is the first email to them.",
+        "Follow-up in the same thread: under 50 words, a new point, empty subject." if follow_up
+        else "This is the first email to them.",
     ]
     if earlier:
         parts.append(block("email_already_sent", earlier))
-    parts.append("Write the email now. Use only the facts above. Do not invent numbers, quotes, funding or a meeting.")
+    parts.append("This is one email for one person. Follow that section of your instructions. "
+                 "Write it now, from the facts above only. Do not invent numbers, quotes, funding or a meeting.")
     written = llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
                              schema=PersonalEmail, effort=settings.effort["copywriter"])
     return _subject(written.subject), _email_body(written.body)
