@@ -42,8 +42,8 @@ def _pipeline(store: ClientStore, settings: Settings, *, llm: bool = True, provi
     from gtm.pipeline import Pipeline
     model = None
     if llm:
-        from gtm.llm import ClaudeLLM  # imported lazily so offline commands need no credentials
-        model = ClaudeLLM(settings)
+        from gtm.llm_fallback import make_llm  # imported lazily so offline commands need no credentials
+        model = make_llm(settings, store.client)
     return Pipeline(store, model, settings, providers=_providers(store.client, settings) if providers else None,
                     events=default_event_log(settings.data_dir))
 
@@ -273,7 +273,12 @@ def cmd_doctor(args, settings: Settings) -> None:
 
 
 KEY_SERVICES = ("ANTHROPIC_API_KEY", "APOLLO_API_KEY", "INSTANTLY_API_KEY", "TREG_API_KEY", "SMARTLEAD_API_KEY",
-                "INBOXKIT_API_KEY")
+                "INBOXKIT_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
+
+
+def _model_fits(model: str, provider: str) -> bool:
+    """A fallback model name only means something to its own provider (deepseek-* vs. the rest)."""
+    return model.lower().startswith("deepseek") == (provider == "deepseek")
 
 
 def _check_key(name: str, value: str) -> str:
@@ -288,6 +293,19 @@ def _check_key(name: str, value: str) -> str:
         except anthropic.APIError as e:
             raise ProviderError(f"Anthropic error: {e}")
         return "accepted by Anthropic"
+    if name.startswith(("OPENAI_API_KEY", "DEEPSEEK_API_KEY")):     # the AI fallback: list models, free
+        from gtm.llm_fallback import PROVIDERS, FallbackUnavailable, OpenAICompatLLM
+        provider = PROVIDERS["openai" if name.startswith("OPENAI") else "deepseek"]
+        import os
+        client = name[len(provider.key_name) + 1:].lower().replace("_", "-") or None
+        model = (os.environ.get(f"GTM_LLM_FALLBACK_MODEL_{name[len(provider.key_name) + 1:]}" if client else "")
+                 or os.environ.get("GTM_LLM_FALLBACK_MODEL") or None)
+        if model and not _model_fits(model, provider.name):
+            model = None
+        try:
+            return OpenAICompatLLM(provider, value, model, Settings()).check()
+        except FallbackUnavailable as e:
+            raise ProviderError(str(e))
     if name.startswith("APOLLO_API_KEY"):
         from gtm.providers import apollo
         data = apollo.Apollo(value).api.request(
@@ -370,12 +388,12 @@ def cmd_treg(args, settings: Settings) -> None:
 def _autopilot(args, settings: Settings):
     from gtm.autopilot import Autopilot, load_settings
     from gtm.events import default_event_log
-    from gtm.llm import ClaudeLLM
+    from gtm.llm_fallback import make_llm
     from gtm.pipeline import Pipeline
     from gtm.providers.factory import build_providers
     store = _store(settings, args.client)
     built = build_providers(store.client, settings)
-    pipe = Pipeline(store, ClaudeLLM(settings), settings, providers=built.providers,
+    pipe = Pipeline(store, make_llm(settings, store.client), settings, providers=built.providers,
                     events=default_event_log(settings.data_dir))
     return Autopilot(pipe, load_settings(store), built.missing)
 

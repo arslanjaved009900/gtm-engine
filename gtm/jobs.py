@@ -270,11 +270,11 @@ def explain(exc: BaseException) -> str:
 
 def _default_pipeline(store: ClientStore, settings: Settings):
     from gtm.events import JsonlEventLog
-    from gtm.llm import ClaudeLLM
+    from gtm.llm_fallback import make_llm
     from gtm.pipeline import Pipeline
     from gtm.providers.factory import build_providers
     built = build_providers(store.client, settings)
-    pipe = Pipeline(store, ClaudeLLM(settings), settings, providers=built.providers,
+    pipe = Pipeline(store, make_llm(settings, store.client), settings, providers=built.providers,
                     events=JsonlEventLog(settings.data_dir))
     pipe.missing_keys = built.missing
     return pipe
@@ -303,6 +303,9 @@ def process(job: dict, call: Callable[..., dict], make_pipeline=_default_pipelin
             os.environ["ANTHROPIC_API_KEY"] = secret("ANTHROPIC_API_KEY", client)
             pipe = make_pipeline(store, settings)
             note = run_step(job, store, pipe)
+            notice = getattr(getattr(pipe, "llm", None), "notice", "")
+            if isinstance(notice, str) and notice and notice not in note:
+                note = f"{note} {notice}." if note else f"{notice}."
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the page
             ok, note = False, explain(exc)
             log.error("Job %s failed:\n%s", job["id"], traceback.format_exc())

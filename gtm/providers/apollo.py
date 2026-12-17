@@ -4,7 +4,8 @@ Bulk match finds a person by Apollo id (people from the search, and preview lead
 id) or, for preview and seeded leads without one, by first name and company (domain and name; the last name
 only when it is real, never a masked "We***s"). A match by first name alone is kept only when Apollo's
 person has the same first name, works at the same company and, when both are known, holds a similar title.
-A match also gives the person's real name and LinkedIn profile.
+A match also gives the person's real name, LinkedIn profile, photo (`photo_url`) and company logo
+(`organization.logo_url`); the search gives the same two pictures when Apollo has them.
 
 Parameter names match Apollo's People API Search. The REST paths in ENDPOINTS
 could not be checked against the live docs from the build sandbox: run
@@ -133,6 +134,7 @@ def person_to_lead(p: dict) -> Lead:
         linkedin_url=p.get("linkedin_url") or "", location=location,
         company_name=org.get("name") or p.get("organization_name") or "",
         company_domain=_domain(org), company_info=info,
+        photo_url=p.get("photo_url") or "", company_logo_url=org.get("logo_url") or "",
         email=p.get("email") or "", email_source="apollo" if p.get("email") else "",
     )
 
@@ -177,7 +179,8 @@ class Apollo:
                     m = next((x for x in order if x and _same_person(lead, x)), None) or {}
                 if not m:
                     continue
-                who = {k: m.get(k) or "" for k in ("first_name", "last_name", "linkedin_url", "title")}
+                who = {k: m.get(k) or "" for k in ("first_name", "last_name", "linkedin_url", "title", "photo_url")}
+                who["company_logo_url"] = (m.get("organization") or {}).get("logo_url") or ""
                 if any(who.values()):
                     result.people[lead.key] = who
                 # Only work emails Apollo itself rates as verified; guesses bounce.

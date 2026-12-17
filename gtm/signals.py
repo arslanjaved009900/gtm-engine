@@ -52,7 +52,7 @@ from pathlib import Path
 
 from gtm.leads import Lead, LeadStore, jsonl_lines
 from gtm.providers.unipile import (Disconnected, InviteLimit, NotFound, PushBack, Throttled, Unipile, UnipileError,
-                                   page, public_identifier)
+                                   company_logo, page, profile_photo, public_identifier)
 
 log = logging.getLogger(__name__)
 
@@ -368,6 +368,7 @@ def person_from(u: dict) -> dict | None:
             "headline": str(u.get("headline") or u.get("description") or "").strip(),
             "location": str(u.get("location") or spec.get("location") or "").strip(),
             "profile_url": str(u.get("profile_url") or ""), "type": str(u.get("type") or "individual"),
+            "photo_url": profile_photo(u),
             "self": distance == "SELF" or u.get("is_self") is True}
 
 
@@ -386,6 +387,8 @@ def with_profile(person: dict, prof: dict) -> dict:
     p["headline"] = str(prof.get("headline") or prof.get("description") or p.get("headline") or "").strip()
     if prof.get("profile_url"):
         p["profile_url"] = str(prof["profile_url"])
+    p["photo_url"] = profile_photo(prof) or p.get("photo_url") or ""
+    p["company_logo_url"] = company_logo(prof) or p.get("company_logo_url") or ""
     exp = spec.get("experience") if isinstance(spec.get("experience"), list) else prof.get("experience")
     jobs = [e for e in exp or [] if isinstance(e, dict)]
     current = next((e for e in jobs if not e.get("ended_on")), jobs[0] if jobs else None)
@@ -423,6 +426,7 @@ def lead_from(person: dict, signal: dict) -> Lead:
                 source_id=str(person.get("id") or pub), first_name=first.strip(), last_name=last.strip(),
                 title=title[:200], linkedin_url=url, location=person.get("location") or "",
                 company_name=company[:200], company_info={k: str(v)[:200] for k, v in info.items()},
+                photo_url=person.get("photo_url") or "", company_logo_url=person.get("company_logo_url") or "",
                 signal={k: str(v) for k, v in signal.items() if v not in (None, "")})
 
 
