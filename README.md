@@ -175,11 +175,15 @@ When a lead is interested, the Reply Handler offers three free times from the cl
    ```
 
    It prints the three keys to save on the admin keys page (app.layveo.com/admin/keys). Nothing is written to disk.
+
+   The admin keys page only has fields for the `*_API_KEY` keys. Until it has more, add the other keys in Supabase (Layveo project → **Integrations → Vault → Add new secret**), named `gtm_engine_` + the key name, e.g. `gtm_engine_GOOGLE_CALENDAR_REFRESH_TOKEN_NORTHWIND`. The engine receives Vault secrets with these names (each optionally with a `_<CLIENT>` suffix): `GOOGLE_CALENDAR_CLIENT_ID`, `_CLIENT_SECRET`, `_REFRESH_TOKEN`, the `MS_CALENDAR_*` keys, `GTM_BOOKING`, `GTM_SENDER`, `MAILBOXES`, `GTM_UNSUBSCRIBE_SECRET`, `GTM_UNSUBSCRIBE_URL` (database function `gtmengine_service_secrets`).
 3. Turn booking on for that client only, with a key on the same page (or a `booking` block in `autopilot.json`, which wins when present):
 
    ```
    GTM_BOOKING_NORTHWIND = {"enabled": true, "calendar": "google", "host_timezone": "America/New_York", "working_hours": "09:00-17:00", "meeting_minutes": 30}
    ```
+
+   `working_hours` may cross midnight: a host in Karachi meeting US leads uses e.g. `"18:00-02:00"`. A slot is offered only when it is inside the host's hours and the lead's own `lead_hours` (default 08:30-18:00, weekdays), so check with `gtm calendar-check` that both overlap.
 
 4. Check what the agent would offer: `gtm calendar-check northwind --lead-tz Europe/London` (with the keys in your environment).
 
