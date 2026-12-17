@@ -142,9 +142,16 @@ def outreach_on(campaign_dir: Path) -> bool:
 
 
 def sourcing_on(campaign_dir: Path) -> bool:
-    """Whether the agent may look for new leads. True for campaigns without agent.json."""
+    """Whether the agent may look for new leads. True for campaigns without agent.json. An agent built on the
+    person's own list (CSV) with no target to search by never searches: it works through that list."""
     spec = load(campaign_dir)
-    return spec is None or _switch(spec, "sourcing", True)
+    if spec is None:
+        return True
+    source = spec.get("source") if isinstance(spec.get("source"), dict) else {}
+    icp = spec.get("icp") if isinstance(spec.get("icp"), dict) else {}
+    if source.get("kind") == "csv" and not (icp.get("job_titles") or icp.get("industries") or icp.get("keywords")):
+        return False
+    return _switch(spec, "sourcing", True)
 
 
 def paused(campaign_dir: Path) -> bool:
@@ -483,6 +490,25 @@ def _lead_from_preview(p: dict) -> Lead:
                 fit_reasons=["kept by you in the preview"])
 
 
+SEED_LEADS = "seed_leads.jsonl"
+
+
+def seed_list(campaign_dir: Path) -> list[dict]:
+    """The person's own list (the wizard's CSV source): one lead per line, in the preview lead shape."""
+    path = Path(campaign_dir) / SEED_LEADS
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
 def seed_preview(ap, name: str, spec: dict) -> int:
     """Put the kept preview leads first in the list, once. Suppressed people, people already in this or
     another campaign, and people also rejected are left out."""
@@ -493,7 +519,7 @@ def seed_preview(ap, name: str, spec: dict) -> int:
     st = state(cdir)
     if st.get("preview_seeded"):
         return 0
-    kept, _ = _preview(spec)
+    kept = [*_preview(spec)[0], *seed_list(cdir)]
     blocked = never_contact(cdir)
     try:
         excluded = ap.store.load("general_icp", GeneralICP).excluded_domains
