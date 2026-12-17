@@ -38,6 +38,45 @@ def to_html(body: str) -> str:
     return "".join(f"<div>{html.escape(line, quote=False) or '<br>'}</div>" for line in lines)
 
 
+def personal_subject_var(step: int) -> str:
+    return f"personal_subject_{step}"
+
+
+def personal_body_var(step: int) -> str:
+    return f"personal_body_{step}"
+
+
+def with_personal_placeholders(seq: Sequence, steps: set[int]) -> Sequence:
+    """A copy of the sequence whose personalized steps are filled per lead at send time."""
+    if not steps:
+        return seq
+    variants = []
+    for variant in seq.variants:
+        replaced = []
+        for email_step in variant.steps:
+            if email_step.step in steps:
+                replaced.append(email_step.model_copy(update={
+                    "subject": "{{" + personal_subject_var(email_step.step) + "}}",
+                    "body": "{{" + personal_body_var(email_step.step) + "}}",
+                    "claims": [],
+                }))
+            else:
+                replaced.append(email_step)
+        variants.append(variant.model_copy(update={"steps": replaced}))
+    return seq.model_copy(update={"variants": variants})
+
+
+def personal_shell(name: str, steps: list[int]) -> Sequence:
+    """A sequence of plain steps, one per personal email, for a campaign that has no shared copy."""
+    from gtm.schemas import EmailStep, Variant
+    top = max(steps) if steps else 1
+    email_steps = [EmailStep(step=i, day_offset=0 if i == 1 else 3, purpose="Personal email",
+                             subject="Hello", body="Hello", claims=[]) for i in range(1, top + 1)]
+    return Sequence(campaign_name=name,
+                    variants=[Variant(variant_id="A", angle="personal", steps=email_steps, retired=False, tests="")],
+                    personalization_variables=[], notes_for_reviewer="")
+
+
 def build_sequences(seq: Sequence) -> list[dict]:
     lengths = {len(v.steps) for v in seq.variants}
     if len(lengths) != 1:

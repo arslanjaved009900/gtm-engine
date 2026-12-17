@@ -200,7 +200,7 @@ def copy_keys(seq: dict | None) -> list[str]:
     for n in _live_nodes(seq):
         if n.get("type") == "linkedin_invite" and n.get("note"):
             keys.add(str(n["note"]))
-        if n.get("type") == "linkedin_message" and n.get("copy"):
+        if n.get("type") == "linkedin_message" and n.get("voice") != "personalized" and n.get("copy"):
             keys.add(str(n["copy"]))
 
     def order(k: str):
@@ -212,11 +212,33 @@ def copy_keys(seq: dict | None) -> list[str]:
     return sorted(keys, key=order)
 
 
-def needs_email_copy(campaign_dir: Path) -> bool:
-    """Whether the campaign needs approved emails before it can start. Only a tree with no email step
-    does not (a LinkedIn-only tree); campaigns without a tree keep today's rules."""
+def personal_email_steps(seq: dict | None) -> list[int]:
+    """Email steps the tree writes per lead, in order."""
+    steps = []
+    for n in _live_nodes(seq):
+        if n.get("type") == "email" and n.get("voice") == "personalized":
+            steps.append(int(n.get("step") or 1))
+    return steps
+
+
+def uses_shared_email(seq: dict | None) -> bool:
+    """An email step that sends the campaign's shared copy. A missing tree keeps today's rule."""
+    if seq is None:
+        return True
+    return any(n.get("type") == "email" and n.get("voice") != "personalized" for n in _live_nodes(seq))
+
+
+def needs_email(campaign_dir: Path) -> bool:
+    """Whether leads need an email address. A LinkedIn-only tree does not."""
     seq = load(campaign_dir)
     return True if seq is None else uses_email(seq)
+
+
+def needs_email_copy(campaign_dir: Path) -> bool:
+    """Whether the campaign needs approved shared emails before it can start. A tree whose email
+    steps are all written per lead does not. Campaigns without a tree keep today's rules."""
+    seq = load(campaign_dir)
+    return True if seq is None else uses_shared_email(seq)
 
 
 # --------------------------------------------------------------------------- templates (same as the app's)
@@ -754,6 +776,8 @@ class SequenceRunner:
         if not self._caps().allows(ctx.name, "email"):
             self._wait(f"{ctx.name}: today's email limit for this agent is reached; more go out tomorrow")
             return None
+        if str(node.get("voice") or "") == "personalized":
+            return self._personal_email(ctx, email, row, node, lead, sender, rec, driven, platform)
         if not self.store.is_approved("sequence", ctx.name):
             self._wait(f"{ctx.name}: a person to approve the emails")
             return None
@@ -775,6 +799,9 @@ class SequenceRunner:
                     return ("skipped: this address is blocked, finished or in another campaign", "")
                 result = f"email {step} queued"
             else:
+                payload = self._with_personal_vars(ctx, email, payload)
+                if payload is None:
+                    return None
                 sender.add_leads(rec["campaign_id"], [payload])
                 result = f"added to {platform}, which sends the emails"
             if not rec.get("platform_active"):
@@ -786,6 +813,141 @@ class SequenceRunner:
         row["email_added"] = True
         self._caps().spend(ctx.name, "email")
         return (result, "email")
+
+    def _personal_email(self, ctx: Ctx, email: str, row: dict, node: dict, lead, sender, rec: dict,
+                        driven: bool, platform: str):
+        """A unique email for this lead. Our mailboxes send it as this step. Instantly and Smartlead get
+        every personal email in this tree before the lead is added, because they send the follow-ups."""
+        from gtm.operator import LaunchRecord, lead_payload, sender_first_name
+        from gtm.schemas import BusinessBrain
+        step = int(node.get("step") or 1)
+        written = self._one_personal_email(ctx, email, node, lead, row)
+        if not written:
+            return None
+        subject, body = written
+        try:
+            brain = self.store.load("brain", BusinessBrain)
+        except (FileNotFoundError, ValueError):
+            self._wait(f"{ctx.name}: a company profile before a personal email can be written")
+            return None
+        company = (self.store.read_brief(ctx.name) or {}).get("sender_company") or brain.company_name
+        payload = lead_payload(lead, sender_first_name(brain), company)
+        try:
+            if driven:
+                if not sender.send_step(rec["campaign_id"], payload, step, message={"subject": subject, "body": body}):
+                    return ("skipped: this address is blocked, finished or in another campaign", "")
+                result = "personal email queued"
+            else:
+                payload = self._with_personal_vars(ctx, email, payload)
+                if payload is None:
+                    return None
+                sender.add_leads(rec["campaign_id"], [payload])
+                result = f"added to {platform}, which sends the emails"
+            if not rec.get("platform_active"):
+                sender.activate(rec["campaign_id"])
+                LaunchRecord(ctx.dir).save({**LaunchRecord(ctx.dir).load(), "platform_active": True})
+        except Exception as exc:  # noqa: BLE001 - try again next run
+            self.ap.report.errors.append(f"personal email for {email} in {ctx.name}: {exc}"[:300])
+            return None
+        row["email_added"] = True
+        self._caps().spend(ctx.name, "email")
+        return (result, "email")
+
+    def _one_personal_email(self, ctx: Ctx, email: str, node: dict, lead, row: dict) -> tuple[str, str] | None:
+        """(subject, body) for this step, written once and kept. None leaves the lead here."""
+        from gtm.autopilot import OutOfBudget
+        nid = next((i for i, n in ctx.seq["nodes"].items() if n is node), "")
+        saved = row.get("personal_email") if isinstance(row.get("personal_email"), dict) else {}
+        cached = saved.get(nid) if isinstance(saved.get(nid), dict) else None
+        if cached and str(cached.get("body") or "").strip():
+            return str(cached.get("subject") or ""), str(cached["body"])
+        try:
+            self.ap._check_budget()
+            subject, body = self._write_personal_email(ctx, email, node, lead, saved)
+        except OutOfBudget as exc:
+            self._wait(f"{ctx.name}: Claude credit to write a personal email ({exc})")
+            return None
+        except Exception as exc:  # noqa: BLE001 - one unwritten email must not stop the other leads
+            if "credit balance is too low" in str(exc):
+                self._wait(f"{ctx.name}: Claude credit to write a personal email")
+                return None
+            log.exception("Personal email for %s in %s failed", email, ctx.name)
+            self.ap.report.errors.append(f"{ctx.name}: personal email for {email}: {type(exc).__name__}"[:300])
+            return None
+        if not body:
+            self._wait(f"{ctx.name}: a personal email for {email} (the writer returned nothing)")
+            return None
+        if nid:
+            row["personal_email"] = {**saved, nid: {"subject": subject, "body": body}}
+        return subject, body
+
+    def _write_personal_email(self, ctx: Ctx, email: str, node: dict, lead, saved: dict) -> tuple[str, str]:
+        from gtm.agents.copywriter import write_personal_email
+        from gtm.schemas import BusinessBrain, CampaignICP
+        from gtm.signals import signal_line
+        brain = self.store.load("brain", BusinessBrain)
+        try:
+            icp = self.store.load("campaign_icp", CampaignICP, campaign=ctx.name).model_dump(include={
+                "segment_definition", "persona_role", "persona_titles", "angle_hypothesis", "pains_addressed",
+                "perfect_fit_description"})
+        except (FileNotFoundError, ValueError):
+            icp = {}
+        earlier = ""
+        for item in saved.values():
+            if isinstance(item, dict) and str(item.get("body") or "").strip():
+                earlier = f"Subject: {item.get('subject') or ''}\n{item.get('body')}"
+        return write_personal_email(
+            self.ap.pipe.llm, self.ap.pipe.settings, brain=brain, icp=icp, brief=self.store.read_brief(ctx.name),
+            lead={"first_name": lead.first_name, "last_name": lead.last_name, "title": lead.title,
+                  "company": lead.company_name, "location": lead.location, "fit_reasons": lead.fit_reasons[:6],
+                  "signal": lead.signal or {}, "signal_line": signal_line(lead)},
+            step_brief=str(node.get("brief") or "")[:400], follow_up=bool(earlier), earlier=earlier)
+
+    def _personal_nodes(self, ctx: Ctx) -> list[tuple[str, dict]]:
+        return [(i, n) for i in reachable(ctx.seq)
+                if (n := ctx.seq["nodes"].get(i)) and n.get("type") == "email" and n.get("voice") == "personalized"]
+
+    def _with_personal_vars(self, ctx: Ctx, email: str, payload: dict) -> dict | None:
+        """Fill personal_subject_N and personal_body_N for Instantly or Smartlead. None means wait."""
+        nodes = self._personal_nodes(ctx)
+        if not nodes:
+            return payload
+        lead, row = ctx.leads[email], ctx.state[email]
+        texts: dict[int, tuple[str, str]] = {}
+        for _nid, node in nodes:
+            written = self._one_personal_email(ctx, email, node, lead, row)
+            if not written:
+                return None
+            texts[int(node.get("step") or 1)] = written
+        if not self._arm_personal_steps(ctx, sorted(texts)):
+            self._wait(f"{ctx.name}: this email campaign already sends one message for everyone. "
+                       "A personal email starts on the next campaign.")
+            return None
+        custom = dict(payload.get("custom_variables") or {})
+        for step, (subject, body) in texts.items():
+            custom[f"personal_subject_{step}"] = subject
+            custom[f"personal_body_{step}"] = body
+        return {**payload, "custom_variables": custom}
+
+    def _arm_personal_steps(self, ctx: Ctx, steps: list[int]) -> bool:
+        """Point those campaign steps at the per-lead variables, once, before anyone is in the campaign."""
+        from gtm.operator import (LaunchRecord, build_sequences, personal_shell, with_personal_placeholders)
+        from gtm.schemas import Sequence
+        rec = LaunchRecord(ctx.dir).load()
+        have = {int(x) for x in rec.get("personal_steps") or []}
+        if set(steps) <= have:
+            return True
+        if any(isinstance(r, dict) and r.get("email_added") for r in ctx.state.values()):
+            return False
+        try:
+            seq = self.store.load("sequence", Sequence, campaign=ctx.name)
+        except (FileNotFoundError, ValueError):
+            seq = personal_shell(ctx.name, steps)
+        seq = with_personal_placeholders(seq, set(steps) | have)
+        sender = getattr(getattr(self.ap.pipe, "providers", None), "sender", None)
+        sender.update_campaign(rec["campaign_id"], {"sequences": build_sequences(seq)})
+        LaunchRecord(ctx.dir).save({**LaunchRecord(ctx.dir).load(), "personal_steps": sorted(have | set(steps))})
+        return True
 
     # ----- LinkedIn --------------------------------------------------------------------
     def _copy(self, ctx: Ctx) -> dict | None:
@@ -803,10 +965,10 @@ class SequenceRunner:
         return ctx.copy
 
     def _held(self, ctx: Ctx) -> bool:
-        """Nothing goes out on LinkedIn while the messages wait for approval: an edited linkedin_copy.json
-        has approved false, and a tree that uses messages needs approved ones. A tree with no message
-        keys and no copy file (visits only, say) runs."""
-        if not (copy_keys(ctx.seq) or (ctx.dir / "linkedin_copy.json").exists()):
+        """Nothing goes out on LinkedIn while a shared message this tree uses is still waiting for approval.
+        A step set to a personal message does not use that file. A tree with no shared copy (visits only,
+        or personal messages) runs."""
+        if not copy_keys(ctx.seq):
             return False
         return self._copy(ctx) is None
 
@@ -900,7 +1062,7 @@ class SequenceRunner:
         node, row = ctx.seq["nodes"][nid], ctx.state[email]
         lirow = self.li._state(ctx.name)[email]
         try:
-            result, action, used = self._li_action(acc, ctx, email, node, lirow)
+            result, action, used = self._li_action(acc, ctx, email, node, lirow, nid)
         except (PushBack, Disconnected, Throttled) as exc:
             self.li._account_error(acc, exc)
             return ""
@@ -917,7 +1079,60 @@ class SequenceRunner:
         self.li.book.save()
         return used
 
-    def _li_action(self, acc: dict, ctx: Ctx, email: str, node: dict, lirow: dict) -> tuple:
+    def _personal_text(self, ctx: Ctx, email: str, nid: str, node: dict, lirow: dict) -> str:
+        """The message for this lead and this step. Written once, then kept, so a retry does not ask again.
+        A missing Claude credit leaves the lead on this step. It does not stop the rest of the run."""
+        from gtm.autopilot import OutOfBudget
+        row = ctx.state[email]
+        saved = row.get("personal") if isinstance(row.get("personal"), dict) else {}
+        cached = str(saved.get(nid) or "").strip()
+        if cached:
+            return cached
+        try:
+            self.ap._check_budget()
+            text = self._write_personal(ctx, email, node, lirow, saved)
+        except OutOfBudget as exc:
+            self._wait(f"{ctx.name}: Claude credit to write a personal LinkedIn message ({exc})")
+            return ""
+        except Exception as exc:  # noqa: BLE001 - one unwritten message must not stop the other leads
+            if "credit balance is too low" in str(exc):
+                self._wait(f"{ctx.name}: Claude credit to write a personal LinkedIn message")
+                return ""
+            log.exception("Personal LinkedIn message for %s in %s failed", email, ctx.name)
+            self.ap.report.errors.append(f"{ctx.name}: personal LinkedIn message for {email}: {type(exc).__name__}"[:300])
+            return ""
+        if not text:
+            self._wait(f"{ctx.name}: a personal LinkedIn message for {email} (the writer returned nothing)")
+            return ""
+        row["personal"] = {**saved, nid: text}
+        return text
+
+    def _write_personal(self, ctx: Ctx, email: str, node: dict, lirow: dict, saved: dict) -> str:
+        from gtm.agents.copywriter import write_personal_linkedin
+        from gtm.schemas import BusinessBrain, CampaignICP
+        from gtm.signals import signal_line
+        lead = ctx.leads[email]
+        try:
+            brain = self.store.load("brain", BusinessBrain)
+        except (FileNotFoundError, ValueError):
+            return ""
+        try:
+            icp = self.store.load("campaign_icp", CampaignICP, campaign=ctx.name).model_dump(include={
+                "segment_definition", "persona_role", "persona_titles", "angle_hypothesis", "pains_addressed",
+                "perfect_fit_description"})
+        except (FileNotFoundError, ValueError):
+            icp = {}
+        earlier = ""
+        if lirow.get("messaged_at"):
+            earlier = next((str(v) for v in saved.values() if str(v).strip()), "")
+        return write_personal_linkedin(
+            self.ap.pipe.llm, self.ap.pipe.settings, brain=brain, icp=icp, brief=self.store.read_brief(ctx.name),
+            lead={"first_name": lead.first_name, "last_name": lead.last_name, "title": lead.title,
+                  "company": lead.company_name, "location": lead.location, "fit_reasons": lead.fit_reasons[:6],
+                  "signal": lead.signal or {}, "signal_line": signal_line(lead)},
+            step_brief=str(node.get("brief") or "")[:400], follow_up=bool(lirow.get("messaged_at")), earlier=earlier)
+
+    def _li_action(self, acc: dict, ctx: Ctx, email: str, node: dict, lirow: dict, nid: str) -> tuple:
         """(result or None to stay, history action, daily budget used)."""
         from gtm.providers.unipile import NotFound, Unipile, public_identifier
         lead, kind, t = ctx.leads[email], node["type"], self.now()
@@ -948,10 +1163,15 @@ class SequenceRunner:
         if kind == "linkedin_message":
             if lirow.get("stage") not in CONNECTED:
                 return "skipped: not connected on LinkedIn", "", ""
-            key = str(node.get("copy") or "")
-            text = (self._copy(ctx) or {}).get(key, "")
-            if not str(text).strip():
-                return f"skipped: no text for {key or 'this message'}", "", ""
+            if str(node.get("voice") or "") == "personalized":
+                text = self._personal_text(ctx, email, nid, node, lirow)
+                if not str(text).strip():
+                    return None, "", ""              # stays on this step until a message is written
+            else:
+                key = str(node.get("copy") or "")
+                text = (self._copy(ctx) or {}).get(key, "")
+                if not str(text).strip():
+                    return f"skipped: no text for {key or 'this message'}", "", ""
             which = "message_2" if lirow.get("messaged_at") else "message_1"
             used = self.li._message(acc, ctx.name, lirow, lead, {which: text}, which)
             if used:

@@ -770,9 +770,10 @@ class NativeSender:
                 self._store(c)
             return True
 
-    def send_step(self, campaign_id: str, lead: dict, step: int) -> bool:
+    def send_step(self, campaign_id: str, lead: dict, step: int, message: dict | None = None) -> bool:
         """Outreach trees: make email `step` (1-based) of the campaign due now for this lead, adding the lead
         first when needed. It goes out on the next tick, within every mailbox limit and the sending window.
+        `message` ({subject, body}) is that person's own email and replaces the shared text for this step.
         False when the lead cannot get it (blocked, in another campaign, finished, replied or bounced)."""
         with self._locked():
             addr = (lead.get("email") or "").lower()
@@ -781,9 +782,15 @@ class NativeSender:
             c = self._load(campaign_id)
             entry = c["leads"].get(addr)
             steps = c["payload"]["sequences"][0]["steps"]
+            if message and str(message.get("body") or "").strip() and step > len(steps):
+                while len(steps) < step:
+                    steps.append({"type": "email", "delay": 0, "variants": [{"subject": "", "body": " "}]})
             if entry is None or entry["status"] != "active" or not 1 <= step <= len(steps):
                 return False
             entry["step"] = step - 1
+            if message and str(message.get("body") or "").strip():
+                entry.setdefault("overrides", {})[str(step)] = {
+                    "subject": str(message.get("subject") or ""), "body": str(message.get("body") or "")}
             away = entry.get("paused_until")              # an out-of-office lead keeps its return date
             entry["next_at"] = max(self.clock(), datetime.fromisoformat(away)).isoformat() if away \
                 else self.clock().isoformat()
@@ -1066,8 +1073,12 @@ class NativeSender:
                 variants = step["variants"]
                 v = variants[min(entry["variant"], len(variants) - 1)]
                 lead = entry["lead"]
-                body = render(html_to_text(v["body"]), lead, box)
-                subject = render(v.get("subject") or "", lead, box)
+                override = (entry.get("overrides") or {}).get(str(entry["step"] + 1))
+                if override:
+                    body, subject = override.get("body") or "", override.get("subject") or ""
+                else:
+                    body = render(html_to_text(v["body"]), lead, box)
+                    subject = render(v.get("subject") or "", lead, box)
                 threaded = entry["step"] > 0 and entry["message_ids"] and \
                     (not subject or subject == entry["subject"])
                 if threaded:

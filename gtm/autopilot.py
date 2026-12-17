@@ -1763,7 +1763,7 @@ class Autopilot:
             if self.pipe.providers is None or self.pipe.providers.source is None:
                 self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
-            if self.pipe.providers.verifier is None and sequence.needs_email_copy(s.dir / "campaigns" / name) \
+            if self.pipe.providers.verifier is None and sequence.needs_email(s.dir / "campaigns" / name) \
                     and not any(getattr(e, "name", "") == "treg" for e in self.pipe.providers.enrichers or []):
                 self._wait(cs, "an email checker: connect Instantly, or ask the Layveo team to turn on email "
                                "checks, so new emails can be verified before they are sent")

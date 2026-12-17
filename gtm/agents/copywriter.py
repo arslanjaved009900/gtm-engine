@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
+from pydantic import BaseModel, Field
+
 from gtm.agents.base import block, company_block, skill
 from gtm.checks import SIGNAL_EXAMPLE
 from gtm.config import Settings
@@ -114,3 +118,89 @@ def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
                      f"person at {brain.company_name}.")
     return llm.structured(system=skill("linkedin_copywriter"), prompt="\n\n".join(parts),
                           schema=LinkedInCopy, effort=settings.effort["copywriter"])
+
+
+class PersonalMessage(BaseModel):
+    """One LinkedIn message for one lead. Plain text the account can send as-is."""
+    text: str = Field(description="The message. Plain sentences, no markdown, no links, no subject line. "
+                                  "Under 500 characters. One easy ask.")
+
+
+def write_personal_linkedin(llm: LLM, settings: Settings, *, brain: BusinessBrain, icp: dict, brief: dict,
+                            lead: dict, step_brief: str, follow_up: bool, earlier: str) -> str:
+    """A LinkedIn message for one person, from the offer, the ICP and that person's facts."""
+    parts = [
+        block("company", {"name": brain.company_name, "one_liner": brain.one_liner,
+                          "offer": brain.offer.model_dump(), "tone": brain.tone_of_voice,
+                          "forbidden_claims": brain.forbidden_claims,
+                          "sender": brain.sender_persona.model_dump()}),
+        block("who_this_campaign_is_for", icp or "The client chose the audience in the app; no extra target notes."),
+        block("campaign", brief or {}),
+        block("this_person", lead),
+        block("what_this_step_should_do", step_brief or "A short first message and one easy ask."),
+        "Follow-up." if follow_up else "This is the first LinkedIn message to them.",
+    ]
+    if earlier:
+        parts.append(block("message_already_sent", earlier))
+    parts.append("Write the message now. Use only the facts above. Do not invent numbers, quotes, funding or a meeting.")
+    text = llm.structured(system=skill("linkedin_copywriter"), prompt="\n\n".join(parts),
+                          schema=PersonalMessage, effort=settings.effort["copywriter"]).text
+    return _plain(text)
+
+
+class PersonalEmail(BaseModel):
+    """One email for one lead. Subject and body the mailbox can send as-is."""
+    subject: str = Field(description="One short subject line. No Re:, no quotes, no links. "
+                                     "Empty when this is a follow-up that should stay in the same thread.")
+    body: str = Field(description="The email. Plain sentences, no markdown, no links. Under 150 words. One easy ask.")
+
+
+def write_personal_email(llm: LLM, settings: Settings, *, brain: BusinessBrain, icp: dict, brief: dict,
+                         lead: dict, step_brief: str, follow_up: bool, earlier: str) -> tuple[str, str]:
+    """An email for one person, from the offer, the ICP and that person's facts."""
+    parts = [
+        block("company", {"name": brain.company_name, "one_liner": brain.one_liner,
+                          "offer": brain.offer.model_dump(), "tone": brain.tone_of_voice,
+                          "forbidden_claims": brain.forbidden_claims,
+                          "sender": brain.sender_persona.model_dump()}),
+        block("who_this_campaign_is_for", icp or "The client chose the audience in the app; no extra target notes."),
+        block("campaign", brief or {}),
+        block("this_person", lead),
+        block("what_this_step_should_do", step_brief or "A short email and one easy ask."),
+        "Follow-up in the same thread." if follow_up else "This is the first email to them.",
+    ]
+    if earlier:
+        parts.append(block("email_already_sent", earlier))
+    parts.append("Write the email now. Use only the facts above. Do not invent numbers, quotes, funding or a meeting.")
+    written = llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
+                             schema=PersonalEmail, effort=settings.effort["copywriter"])
+    return _subject(written.subject), _email_body(written.body)
+
+
+def _subject(text: str) -> str:
+    one = _plain(text).split("\n")[0]
+    one = re.sub(r"^(re|fw|fwd)\s*:\s*", "", one, flags=re.I).strip()
+    return one[:120]
+
+
+def _email_body(text: str) -> str:
+    """Drop links and markdown, keep the line breaks, and cap the length."""
+    cleaned = re.sub(r"https?://\S+|www\.\S+", "", text or "")
+    cleaned = re.sub(r"[*_`#]+", "", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) <= 4000:
+        return cleaned
+    cut = cleaned[:4000]
+    return (cut.rsplit(" ", 1)[0] if " " in cut else cut).strip()
+
+
+def _plain(text: str) -> str:
+    """Drop links and markdown, and keep a LinkedIn message inside the length cap."""
+    cleaned = re.sub(r"https?://\S+|www\.\S+", "", text or "")
+    cleaned = re.sub(r"[*_`#]+", "", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
+    if len(cleaned) <= 600:
+        return cleaned
+    cut = cleaned[:600]
+    return (cut.rsplit(" ", 1)[0] if " " in cut else cut).strip()

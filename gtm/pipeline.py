@@ -357,7 +357,7 @@ class Pipeline:
                       ai: bool = True) -> tuple[ListBuilder, CampaignICP | None, CampaignBrief]:
         """`ai=False`: no scoring step, and no approved target needed (only enrichment of people found)."""
         from gtm.agentspec import never_contact
-        from gtm.sequence import needs_email_copy
+        from gtm.sequence import needs_email
         if ai:
             self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
@@ -384,7 +384,7 @@ class Pipeline:
             # The segment check always scores, facts or not: deciding is its whole point.
             prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
             if ai and (scout or getattr(p, "companies", None) is not None) else None,
-            unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign),
+            unverified_ok=not needs_email(self.store.dir / "campaigns" / campaign),
             blocked=set(never_contact(self.store.dir / "campaigns" / campaign)))
         return builder, icp, brief
 
@@ -556,13 +556,21 @@ class Pipeline:
         upload just those addresses (an empty set creates the campaign for an outreach tree, which adds
         each lead when it reaches its first email step)."""
         activity.step("operator", "Setting up the campaign in Instantly", campaign)
-        self.store.require_approved("sequence", campaign, gate="G2")
+        from gtm.operator import personal_shell, with_personal_placeholders
+        from gtm.sequence import load as load_tree, personal_email_steps, uses_shared_email
+        ls = self.lead_store(campaign)
+        tree = load_tree(ls.dir)
+        personal = personal_email_steps(tree)
+        if personal and not uses_shared_email(tree):
+            seq = personal_shell(campaign, personal)
+            seq_version = 0
+        else:
+            self.store.require_approved("sequence", campaign, gate="G2")
+            seq = self.store.load("sequence", Sequence, campaign=campaign)
+            seq_version = self.store.status()[self.store.key("sequence", campaign)]["version"]
         p = self._need_providers()
         brain = self.store.load("brain", BusinessBrain)
         brief = self._brief(campaign)
-        seq = self.store.load("sequence", Sequence, campaign=campaign)
-        seq_version = self.store.status()[self.store.key("sequence", campaign)]["version"]
-        ls = self.lead_store(campaign)
         leads = ls.load()
         guard = GuardianState(ls.dir)
 
@@ -591,12 +599,14 @@ class Pipeline:
             schedule, capacity = self.sending_plan(campaign, brief, decision.senders, accounts,
                                                    decision.daily_limit, leads)
             payload = build_campaign(name=f"{brain.company_name} | {brief.name} | seq v{seq_version}",
-                                     seq=seq, brief=brief, senders=decision.senders,
+                                     seq=with_personal_placeholders(seq, set(personal)) if personal else seq,
+                                     brief=brief, senders=decision.senders,
                                      daily_limit=decision.daily_limit, schedule=schedule,
                                      daily_total=capacity.total)
             rec = {"campaign_id": p.sender.create_campaign(payload), "sequence_version": seq_version,
                    "status": "paused", "daily_limit": decision.daily_limit, "senders": decision.senders,
-                   "daily_total": capacity.total, **({"schedule": schedule.as_dict()} if schedule else {})}
+                   "daily_total": capacity.total, **({"schedule": schedule.as_dict()} if schedule else {}),
+                   **({"personal_steps": personal} if personal else {})}
             rec["gap"] = self._set_gap(rec["campaign_id"])
             record.save(rec)
             created = True
