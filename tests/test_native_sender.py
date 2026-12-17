@@ -211,3 +211,35 @@ def test_factory_uses_native_sender_when_asked(monkeypatch, tmp_path):
     built = build_providers("northwind", Settings(data_dir=tmp_path))
     assert isinstance(built.providers.sender, NativeSender) and built.missing == []
     assert mailboxes_from_json('[{"email":"A@b.com","password":"p","smtp_host":"s","imap_host":"i","x":1}]')[0].email == "a@b.com"
+
+
+def test_daily_limit_is_a_rolling_24_hours_not_the_utc_date(world):
+    s, cid, smtp, imap, clock = world
+    payload = s._load(cid)["payload"]
+    for sch in payload["campaign_schedule"]["schedules"]:
+        sch["timezone"], sch["timing"] = "America/Los_Angeles", {"from": "09:00", "to": "17:00"}
+    s.update_campaign(cid, {"campaign_schedule": payload["campaign_schedule"]})
+    s.add_leads(cid, leads(20))
+    s.activate(cid)
+    clock["t"] = datetime(2026, 12, 15, 21, 0, tzinfo=UTC)          # 13:00 in Los Angeles
+    for _ in range(16):                                               # until 17:00 PT, across UTC midnight
+        s.tick()
+        clock["t"] += timedelta(minutes=16)
+    assert len(smtp.sent) == 6                                        # 3 per inbox, not 3 more after midnight UTC
+
+
+def test_unsubscribe_link_is_encoded_and_signed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GTM_UNSUBSCRIBE_SECRET", "s3")
+    s = NativeSender(tmp_path, BOXES, smtp=FakeSmtp(), imap=FakeImap(), unsubscribe_url="https://u.example/x")
+    header = s._message(BOXES[0], "jo+sales@acme.com", "hi", "body")["List-Unsubscribe"]
+    assert "e=jo%2Bsales%40acme.com" in header and "t=" in header
+    monkeypatch.setenv("GTM_UNSUBSCRIBE_SECRET", "other")
+    assert s._message(BOXES[0], "jo+sales@acme.com", "hi", "body")["List-Unsubscribe"] != header
+
+
+def test_guard_job_builds_the_native_sender_on_the_pulled_folder(monkeypatch, tmp_path):
+    from gtm import guard_jobs
+    monkeypatch.setenv("GTM_SENDER_NORTHWIND", "native")
+    monkeypatch.setenv("MAILBOXES_NORTHWIND", '[{"email":"a@b.com","password":"p","smtp_host":"s","imap_host":"i"}]')
+    sender = guard_jobs._default_sender("northwind", Settings(data_dir=tmp_path))
+    assert sender.dir == tmp_path / "northwind" / "native"

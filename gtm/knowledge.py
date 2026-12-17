@@ -22,6 +22,7 @@ STOP = frozenset("""a an and are as at be but by can could do does for from have
 of on or our so than that the their them then there these they this to us was we what when where which who
 why will with would you your yours hi hello thanks thank regards best re fw fwd""".split())
 CHUNK_CHARS = 900
+MAX_HEADING = 200
 UNANSWERED = "unanswered.md"
 
 
@@ -39,10 +40,10 @@ def chunks(text: str, limit: int = CHUNK_CHARS) -> list[str]:
         para = para.strip()
         if not para:
             continue
-        if para.startswith("#"):
+        first, _, rest = para.partition("\n")
+        if re.match(r"#{1,6}\s", para) and len(first) <= MAX_HEADING:   # a real Markdown heading
             if buf:
                 out.append(buf)
-            first, _, rest = para.partition("\n")
             heading = first.lstrip("#").strip()
             buf = heading
             para = rest.strip()

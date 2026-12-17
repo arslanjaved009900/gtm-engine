@@ -558,6 +558,9 @@ class Autopilot:
                 d.needs_human = True
                 return "no calendar connected: times in the answer need a person"
             return ""
+        if d.book_slot_id and d.needs_human:
+            # Flagged for a person (hostile, legal, an existing customer, unsure): never book on our own.
+            return f"asked for {d.book_slot_id}; not booked because the reply needs a person"
         if d.book_slot_id:
             slot = slots.get(d.book_slot_id)
             if slot is None:
@@ -658,6 +661,11 @@ class Autopilot:
                                 self.wallclock(), owner="you")
             self.report.waiting.append(f"a person to find an email for a referral in {name}")
             return
+        if self._campaign(name).stop_reason:
+            self.deals.set_next(referrer_email, f"contact the referral {new.email} (campaign {name} is stopped)",
+                                self.wallclock(), owner="you")
+            self.report.waiting.append(f"a person to contact referral {new.email} from {name}")
+            return
         store = LeadStore(self.store.dir / "campaigns" / name)
         leads = store.load()
         suppressed = (self.store.dir / "suppression.txt").read_text().split() \
@@ -665,6 +673,19 @@ class Autopilot:
         if new.email in {lead.email.lower() for lead in leads} or new.email in suppressed \
                 or new.email.split("@")[1] in suppressed:
             return
+        verifier = self.pipe.providers.verifier
+        if verifier is None:
+            self.deals.set_next(referrer_email, f"verify and contact the referral {new.email}", self.wallclock(),
+                                owner="you")
+            self.report.waiting.append(f"an email verifier key, to add referral {new.email} in {name}")
+            return
+        # Verified here, so the live campaign picks it up (qualify, research, launch) even when its
+        # list is already full and the list builder no longer runs.
+        new.verification = verifier.verify(new.email)
+        if new.verification not in ("verified", "catch_all"):
+            self.report.actions.append(f"{name}: referral {new.email} not added (email {new.verification})")
+            return
+        new.move("verified")
         leads.append(new)
         store.save(leads)
         self.report.actions.append(f"{name}: added referral {new.email} to the list")

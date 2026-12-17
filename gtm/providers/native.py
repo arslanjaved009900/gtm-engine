@@ -15,15 +15,19 @@ every minute (`gtm send-worker <client>`): one email per inbox per 9-15 minutes,
 campaign's window and days, within the campaign's and each inbox's daily limit.
 
 State lives in `<client>/native/`: one JSON file per campaign (settings, every lead's place in the
-sequence, the Message-IDs sent), `mailboxes.json` (today's count, last send, IMAP position) and
+sequence, the Message-IDs sent), `mailboxes.json` (sends in the last 24 hours, last send, IMAP position) and
 `replies.jsonl`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import email
 import email.policy
+import fcntl
 import hashlib
+import hmac
+import os
 import html
 import imaplib
 import json
@@ -31,6 +35,7 @@ import logging
 import random
 import re
 import smtplib
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -243,6 +248,31 @@ class NativeSender:
         self.smtp, self.imap = smtp or SmtpTransport(), imap or ImapTransport()
         self.clock, self.rng = clock, rng or random.Random()
         self.unsubscribe_url = unsubscribe_url
+        self._lock_depth = 0
+        self._lock_file = None
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """One writer at a time across processes: the send worker and the autopilot both change the
+        campaign files. Re-entrant within this object."""
+        if self._lock_depth == 0:
+            self._lock_file = open(self.dir / ".lock", "w")
+            fcntl.flock(self._lock_file, fcntl.LOCK_EX)
+        self._lock_depth += 1
+        try:
+            yield
+        finally:
+            self._lock_depth -= 1
+            if self._lock_depth == 0:
+                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+                self._lock_file.close()
+                self._lock_file = None
+
+    @staticmethod
+    def _write(path: Path, text: str) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
 
     # ----- state -----------------------------------------------------------
     def _cpath(self, cid: str) -> Path:
@@ -255,7 +285,7 @@ class NativeSender:
         return json.loads(path.read_text())
 
     def _store(self, c: dict) -> None:
-        self._cpath(c["id"]).write_text(json.dumps(c, indent=1))
+        self._write(self._cpath(c["id"]), json.dumps(c, indent=1))
 
     def _all(self) -> list[dict]:
         return [json.loads(p.read_text()) for p in sorted((self.dir / "campaigns").glob("*.json"))]
@@ -265,7 +295,7 @@ class NativeSender:
         return json.loads(p.read_text()) if p.exists() else {}
 
     def _save_boxstate(self, s: dict) -> None:
-        (self.dir / "mailboxes.json").write_text(json.dumps(s, indent=1))
+        self._write(self.dir / "mailboxes.json", json.dumps(s, indent=1))
 
     def _blocklist(self) -> set[str]:
         p = self.dir / "blocklist.txt"
@@ -280,52 +310,57 @@ class NativeSender:
         raise ProviderError("The native sender does not verify emails; keep a verifier key (Instantly or Treg).")
 
     def create_campaign(self, payload: dict) -> str:
-        cid = f"nat-{uuid.uuid4().hex[:12]}"
-        self._store({"id": cid, "payload": payload, "status": "paused", "created_at": now(), "leads": {},
-                     "daily_limit": payload.get("daily_limit", 0)})
-        return cid
+        with self._locked():
+            cid = f"nat-{uuid.uuid4().hex[:12]}"
+            self._store({"id": cid, "payload": payload, "status": "paused", "created_at": now(), "leads": {},
+                         "daily_limit": payload.get("daily_limit", 0)})
+            return cid
 
     def add_leads(self, campaign_id: str, leads: list[dict]) -> dict:
-        c = self._load(campaign_id)
-        everywhere = {e for other in self._all() for e in other["leads"]}
-        blocked = self._blocklist()
-        senders = [e.lower() for e in c["payload"].get("email_list") or [] if e.lower() in self.boxes]
-        if not senders:
-            raise ProviderError("None of the campaign's inboxes are in this client's mailboxes list.")
-        added = skipped = 0
-        for lead in leads:
-            addr = (lead.get("email") or "").lower()
-            domain = addr.split("@")[-1]
-            if not addr or addr in everywhere or addr in blocked or domain in blocked:
-                skipped += 1
-                continue
-            n_variants = len(c["payload"]["sequences"][0]["steps"][0]["variants"])
-            c["leads"][addr] = {"lead": lead, "step": 0, "next_at": self.clock().isoformat(),
-                                "mailbox": senders[(len(c["leads"])) % len(senders)],
-                                "variant": _variant_for(addr, n_variants), "message_ids": [],
-                                "status": "active", "subject": ""}
-            everywhere.add(addr)
-            added += 1
-        self._store(c)
-        return {"leads_uploaded": added, "skipped_count": skipped}
+        with self._locked():
+            c = self._load(campaign_id)
+            everywhere = {e for other in self._all() for e in other["leads"]}
+            blocked = self._blocklist()
+            senders = [e.lower() for e in c["payload"].get("email_list") or [] if e.lower() in self.boxes]
+            if not senders:
+                raise ProviderError("None of the campaign's inboxes are in this client's mailboxes list.")
+            added = skipped = 0
+            for lead in leads:
+                addr = (lead.get("email") or "").lower()
+                domain = addr.split("@")[-1]
+                if not addr or addr in everywhere or addr in blocked or domain in blocked:
+                    skipped += 1
+                    continue
+                n_variants = len(c["payload"]["sequences"][0]["steps"][0]["variants"])
+                c["leads"][addr] = {"lead": lead, "step": 0, "next_at": self.clock().isoformat(),
+                                    "mailbox": senders[(len(c["leads"])) % len(senders)],
+                                    "variant": _variant_for(addr, n_variants), "message_ids": [],
+                                    "status": "active", "subject": ""}
+                everywhere.add(addr)
+                added += 1
+            self._store(c)
+            return {"leads_uploaded": added, "skipped_count": skipped}
 
     def activate(self, campaign_id: str) -> None:
-        c = self._load(campaign_id)
-        c["status"] = "active"
-        self._store(c)
+        with self._locked():
+            c = self._load(campaign_id)
+            c["status"] = "active"
+            self._store(c)
 
     def pause(self, campaign_id: str) -> None:
-        c = self._load(campaign_id)
-        c["status"] = "paused"
-        self._store(c)
+        with self._locked():
+            c = self._load(campaign_id)
+            c["status"] = "paused"
+            self._store(c)
 
     def update_campaign(self, campaign_id: str, fields: dict) -> dict:
-        c = self._load(campaign_id)
-        c["payload"].update(fields)
-        if "daily_limit" in fields:
-            c["daily_limit"] = fields["daily_limit"]
-        self._store(c)
-        return {"id": campaign_id, **c["payload"]}
+        with self._locked():
+            c = self._load(campaign_id)
+            c["payload"].update(fields)
+            if "daily_limit" in fields:
+                c["daily_limit"] = fields["daily_limit"]
+            self._store(c)
+            return {"id": campaign_id, **c["payload"]}
 
     def set_daily_limit(self, campaign_id: str, daily_limit: int) -> None:
         self.update_campaign(campaign_id, {"daily_limit": daily_limit})
@@ -374,23 +409,25 @@ class NativeSender:
         self.smtp.send(box, msg)
 
     def set_interest(self, campaign_id: str, lead_email: str, category: str) -> None:
-        c = self._load(campaign_id)
-        entry = c["leads"].get(lead_email.lower())
-        if entry is not None:
-            entry["interest"] = category
-            self._store(c)
+        with self._locked():
+            c = self._load(campaign_id)
+            entry = c["leads"].get(lead_email.lower())
+            if entry is not None:
+                entry["interest"] = category
+                self._store(c)
 
     def block(self, value: str) -> None:
-        value = value.lower().strip()
-        with (self.dir / "blocklist.txt").open("a") as f:
-            f.write(value + "\n")
-        for c in self._all():
-            changed = False
-            for addr, entry in c["leads"].items():
-                if (addr == value or addr.endswith("@" + value)) and entry["status"] == "active":
-                    entry["status"], changed = "unsubscribed", True
-            if changed:
-                self._store(c)
+        with self._locked():
+            value = value.lower().strip()
+            with (self.dir / "blocklist.txt").open("a") as f:
+                f.write(value + "\n")
+            for c in self._all():
+                changed = False
+                for addr, entry in c["leads"].items():
+                    if (addr == value or addr.endswith("@" + value)) and entry["status"] == "active":
+                        entry["status"], changed = "unsubscribed", True
+                if changed:
+                    self._store(c)
 
     # ----- the message ----------------------------------------------------------
     def _message(self, box: Mailbox, to: str, subject: str, text: str, *, in_reply_to: str = "",
@@ -407,8 +444,11 @@ class NativeSender:
             if refs:
                 msg["References"] = refs
         if self.unsubscribe_url:
-            token = hashlib.sha256(f"{box.email}:{to}".encode()).hexdigest()[:24]
-            msg["List-Unsubscribe"] = f"<{self.unsubscribe_url}?e={to}&t={token}>, " \
+            secret = os.environ.get("GTM_UNSUBSCRIBE_SECRET", "")
+            token = hmac.new(secret.encode(), f"{box.email}:{to}".encode(), hashlib.sha256).hexdigest()[:32]
+            query = urllib.parse.urlencode({"e": to, "t": token})
+            sep = "&" if "?" in self.unsubscribe_url else "?"
+            msg["List-Unsubscribe"] = f"<{self.unsubscribe_url}{sep}{query}>, " \
                                       f"<mailto:{box.email}?subject=unsubscribe>"
             msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         else:
@@ -420,8 +460,9 @@ class NativeSender:
     def tick(self) -> dict:
         """Read new mail, then send what is due. Returns counts for the log."""
         out = {"read": 0, "replies": 0, "bounces": 0, "sent": 0, "errors": 0}
-        self._read(out)
-        self._send(out)
+        with self._locked():
+            self._read(out)
+            self._send(out)
         return out
 
     def _read(self, out: dict) -> None:
@@ -481,8 +522,14 @@ class NativeSender:
 
     def _send(self, out: dict) -> None:
         t = self.clock()
-        today = t.date().isoformat()
         state = self._boxstate()
+        # Daily limits count the last 24 hours, so a window that crosses midnight (in UTC or anywhere)
+        # cannot reset an inbox's count half way through a sending day.
+        day_ago = t - timedelta(hours=24)
+        for s in state.values():
+            s["sends"] = [x for x in s.get("sends", []) if datetime.fromisoformat(x[0]) > day_ago]
+            for old in ("day", "sent", "by_campaign"):
+                s.pop(old, None)
         for c in self._all():
             if c["status"] != "active" or not in_window(c["payload"], t):
                 continue
@@ -491,8 +538,7 @@ class NativeSender:
             limit = int(c.get("daily_limit") or 0)
             # Campaign cap split across its inboxes (rounded up); the campaign total is enforced too.
             per_box_cap = -(-limit // max(1, len(senders))) if limit else 0
-            sent_today = sum(state.get(e, {}).get("by_campaign", {}).get(c["id"], 0)
-                             for e in senders if state.get(e, {}).get("day") == today)
+            sent_today = sum(1 for e in senders for x in state.get(e, {}).get("sends", []) if x[1] == c["id"])
             changed = False
             for addr, entry in sorted(c["leads"].items(), key=lambda kv: kv[1]["next_at"]):
                 if entry["status"] != "active" or entry["step"] >= len(steps):
@@ -505,10 +551,10 @@ class NativeSender:
                 if box is None or not box.active:
                     continue
                 s = state.setdefault(box.email, {})
-                if s.get("day") != today:
-                    s.update(day=today, sent=0, by_campaign={})
+                s.setdefault("sends", [])
                 cap = min(box.daily_limit, per_box_cap) if per_box_cap else box.daily_limit
-                if s["sent"] >= box.daily_limit or s["by_campaign"].get(c["id"], 0) >= cap:
+                if len(s["sends"]) >= box.daily_limit or \
+                        sum(1 for x in s["sends"] if x[1] == c["id"]) >= cap:
                     continue
                 if s.get("next_ok_at") and datetime.fromisoformat(s["next_ok_at"]) > t:
                     continue
@@ -541,8 +587,7 @@ class NativeSender:
                     entry["next_at"] = (t + timedelta(days=max(1, delay_days))).isoformat()
                 else:
                     entry["status"] = "completed"
-                s["sent"] += 1
-                s["by_campaign"][c["id"]] = s["by_campaign"].get(c["id"], 0) + 1
+                s["sends"].append([t.isoformat(), c["id"]])
                 sent_today += 1
                 gap = EMAIL_GAP_MIN + self.rng.uniform(0, RANDOM_WAIT_MAX)
                 s["next_ok_at"] = (t + timedelta(minutes=gap)).isoformat()

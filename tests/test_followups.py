@@ -88,7 +88,7 @@ def test_a_referral_with_an_email_becomes_a_lead(client, settings, campaign_icp)
               wallclock=lambda: T0).replies()
     leads = {lead.email: lead for lead in LeadStore(client.dir / "campaigns" / SLUG).load()}
     new = leads["sarah@acme.com"]
-    assert new.status == "enriched" and new.first_name == "Sarah" and new.company_domain == "acme.com"
+    assert new.status == "verified" and new.first_name == "Sarah" and new.company_domain == "acme.com"
 
 
 def test_a_suppressed_referral_is_not_added(client, settings, campaign_icp):
@@ -111,3 +111,14 @@ def test_pipeline_moves_forward_only_and_summarises(tmp_path):
     assert d.deals["b@x.com"]["stage"] == "lost"
     s = json.loads((tmp_path / "crm" / "summary.json").read_text())
     assert s["by_stage"]["interested"] == 1 and s["by_stage"]["lost"] == 1
+
+
+def test_an_undeliverable_referral_is_not_added(client, settings, campaign_icp):
+    _live(client, settings, campaign_icp)
+    sender = ReplySender(replies=[reply(1, "Talk to sam@acme.com")])
+    llm = FakeLLM({"ReplyDecisions": [ReplyDecisions(decisions=[decision(
+        category="referral", follow_up_days=0, referred_contact="sam@acme.com")])]})
+    pipe = make_pipe(client, settings, llm, sender=sender)
+    pipe.providers.verifier.results["sam@acme.com"] = "invalid"
+    Autopilot(pipe, cfg(reply_mode="draft"), wallclock=lambda: T0).replies()
+    assert "sam@acme.com" not in {lead.email for lead in LeadStore(client.dir / "campaigns" / SLUG).load()}

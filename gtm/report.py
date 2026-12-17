@@ -52,7 +52,7 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
         for row in _rows(path):
             when = _at(row.get("at", ""))
             cat = row.get("category", "")
-            if row.get("status") == "draft" and row.get("needs_human", True):
+            if row.get("status") == "draft":
                 c["drafts_waiting"] += 1
             if when is None or when < since or cat.startswith("follow_up"):
                 continue

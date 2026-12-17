@@ -60,3 +60,8 @@ def test_empty_client_still_reports(tmp_path):
     path = write(tmp_path, at=NOW)
     assert "**0 meetings booked** from 0 replies" in path.read_text()
     assert json.loads(path.with_suffix(".json").read_text())["reply_to_meeting"] == 0.0
+
+
+def test_every_unsent_draft_is_waiting(tmp_path):
+    _reply(tmp_path / "campaigns" / "cfos", category="interested", status="draft", needs_human=False)
+    assert results(tmp_path, at=NOW)["drafts_waiting"] == 1

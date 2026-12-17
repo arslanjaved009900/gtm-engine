@@ -85,3 +85,11 @@ def test_no_knowledge_folder_changes_nothing(client, settings, campaign_icp):
             return ReplyDecisions(decisions=[])
 
     Autopilot(make_pipe(client, settings, Check({}), sender=sender), cfg(reply_mode="send")).replies()
+
+
+def test_a_huge_hash_line_is_text_not_a_heading_and_chunking_ends(tmp_path):
+    text = "#1 priority " + "x " * 700 + "\n" + "more words " * 300
+    parts = chunks(text)
+    assert parts and all(len(p) <= 1400 for p in parts)
+    long_heading = "# " + "h" * 1000 + "\n\n" + "body " * 400
+    assert all(len(p) <= 1400 for p in chunks(long_heading))

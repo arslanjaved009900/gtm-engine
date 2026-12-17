@@ -195,3 +195,16 @@ def test_offering_a_time_that_is_not_free_waits_for_a_person(client, settings, c
     llm = FakeLLM({"ReplyDecisions": [ReplyDecisions(decisions=[decision(offered_slot_ids=["20261225T0300Z"])])]})
     _ap(client, settings, llm, sender, FakeCalendar()).replies()
     assert sender.sent == []
+
+
+def test_a_reply_flagged_for_a_person_is_not_booked(client, settings, campaign_icp):
+    _live(client, settings, campaign_icp)
+    slot = find_slots([], rules(), now_at=MON_NOON, minutes=20)[0]
+    MeetingBook(client.dir).offer("pat@acme.com", [slot])
+    cal = FakeCalendar()
+    sender = ReplySender(replies=[reply(1, "Tuesday is fine, but your last invoice was wrong.")])
+    llm = FakeLLM({"ReplyDecisions": [ReplyDecisions(decisions=[decision(book_slot_id=slot.id, needs_human=True)])]})
+    _ap(client, settings, llm, sender, cal).replies()
+    assert cal.booked == [] and sender.sent == []
+    row = json.loads((client.dir / "campaigns" / SLUG / "replies.jsonl").read_text().splitlines()[0])
+    assert "not booked" in row["booking"]

@@ -61,11 +61,11 @@ def live_campaigns(store: ClientStore) -> list[str]:
     return out
 
 
-def _default_sender(client: str):
+def _default_sender(client: str, settings: Settings | None = None):
     from gtm.providers.factory import native_sender, sender_mode
     if sender_mode(client) == "native":
-        from gtm.config import Settings
-        sender = native_sender(client, Settings())
+        # The native sender's state is in the client folder: the one this run pulled, not the default.
+        sender = native_sender(client, settings or Settings())
         if sender is None:
             raise ValueError(f"Set MAILBOXES_{client.upper().replace('-', '_')} for the native sender.")
         return sender
@@ -90,7 +90,7 @@ def guard_client(client: str, call: Callable[..., dict], report: GuardReport,
             log.info("%s: no live campaigns.", client)
             return
         settings = dataclasses.replace(Settings(), data_dir=root)
-        sender = make_sender(client)
+        sender = _default_sender(client, settings) if make_sender is _default_sender else make_sender(client)
         pipe = Pipeline(store, None, settings,
                         providers=Providers(source=None, enrichers=[], verifier=None, sender=sender),
                         events=JsonlEventLog(root))
