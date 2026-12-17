@@ -165,6 +165,26 @@ All of this is off or harmless by default: a client with no `booking` block and 
 
 When a lead is interested, the Reply Handler offers three free times from the client's calendar (spread over different days, inside the lead's own working hours). When the lead picks one, the engine checks the slot is still free and books it with an invite and a Meet or Teams link. Nothing is booked for a reply flagged for a person (hostile, legal, an existing customer), and nothing is ever booked on a time the agent made up: an unknown slot, a slot taken meanwhile, or times written with no calendar connected all become a draft for a person. **Booking happens even when `reply_mode` is `draft`** (the invite goes out; the reply text stays a draft). Calendar keys are environment variables, never files: `GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`, `GOOGLE_CALENDAR_REFRESH_TOKEN`, or `MS_CALENDAR_CLIENT_ID`, `MS_CALENDAR_CLIENT_SECRET`, `MS_CALENDAR_REFRESH_TOKEN`, `MS_CALENDAR_TENANT`, `MS_CALENDAR_MAILBOX` (add `_<CLIENT>` to any of them for one client). Offers and meetings are kept in `meetings.json`.
 
+**Setting up booking for a client (pilot).**
+
+1. Create an OAuth client. Google: in Google Cloud, enable the Calendar API, create an OAuth client of type *Desktop app*, and set the consent screen to *In production* (or *Internal* for a Workspace domain; in *Testing* Google expires the refresh token after 7 days). Microsoft: register an app in Entra ID with a *Web* redirect `http://localhost:8765` and the delegated permissions `Calendars.ReadWrite`, `User.Read`, `offline_access`.
+2. On your own computer, sign in once with the account whose calendar takes the meetings:
+
+   ```bash
+   gtm calendar-connect google --client northwind
+   ```
+
+   It prints the three keys to save on the admin keys page (app.layveo.com/admin/keys). Nothing is written to disk.
+3. Turn booking on for that client only, with a key on the same page (or a `booking` block in `autopilot.json`, which wins when present):
+
+   ```
+   GTM_BOOKING_NORTHWIND = {"enabled": true, "calendar": "google", "host_timezone": "America/New_York", "working_hours": "09:00-17:00", "meeting_minutes": 30}
+   ```
+
+4. Check what the agent would offer: `gtm calendar-check northwind --lead-tz Europe/London` (with the keys in your environment).
+
+The job log masks every key whose name contains `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD` or `MAILBOXES`.
+
 **Pipeline.** Every reply moves the lead's deal in `crm/deals.json` (contacted, replied, interested, nurture, meeting booked, meeting held, qualified, won, lost; forward only). After a meeting ends the engine asks a person once how it went:
 
 ```bash

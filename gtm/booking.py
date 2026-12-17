@@ -308,3 +308,40 @@ class MeetingBook:
     def ended_unanswered(self, at: datetime) -> list[dict]:
         """Booked meetings that have ended and still need 'did they show up?'."""
         return [m for m in self.meetings if m["status"] == "booked" and _ts(m["end"]) <= at]
+
+
+# --------------------------------------------------------------------------- connecting a calendar
+GOOGLE_SCOPES = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.freebusy"
+MS_SCOPES = "offline_access Calendars.ReadWrite User.Read"
+
+
+def connect_url(provider: str, client_id: str, redirect_uri: str, state: str, tenant: str = "common") -> str:
+    """The sign-in page for the host's calendar account (`gtm calendar-connect`)."""
+    from urllib.parse import urlencode
+    if provider == "google":
+        return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+            "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
+            "scope": GOOGLE_SCOPES, "access_type": "offline", "prompt": "consent", "state": state})
+    if provider == "microsoft":
+        return f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?" + urlencode({
+            "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
+            "response_mode": "query", "scope": MS_SCOPES, "prompt": "consent", "state": state})
+    raise ValueError(f"Unknown calendar {provider!r}: use google or microsoft.")
+
+
+def exchange_code(provider: str, client_id: str, client_secret: str, code: str, redirect_uri: str,
+                  tenant: str = "common", http: httpx.Client | None = None) -> str:
+    """Trade the sign-in code for the refresh token the engine keeps (never stored by this command)."""
+    url = "https://oauth2.googleapis.com/token" if provider == "google" \
+        else f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+            "client_id": client_id, "client_secret": client_secret,
+            **({"scope": MS_SCOPES} if provider == "microsoft" else {})}
+    r = (http or httpx.Client(timeout=30)).post(url, data=data)
+    if r.status_code >= 400:
+        raise ProviderError(f"Calendar sign-in failed ({r.status_code}): {r.text[:300]}")
+    token = r.json().get("refresh_token")
+    if not token:
+        raise ProviderError("The calendar returned no refresh token. For Google, remove the app's access at "
+                            "myaccount.google.com/permissions and run this again (prompt=consent needs a fresh grant).")
+    return token

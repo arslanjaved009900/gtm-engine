@@ -385,6 +385,83 @@ def cmd_report(args, settings: Settings) -> None:
     print(f"Saved to {path}")
 
 
+def cmd_calendar_connect(args, settings: Settings) -> None:
+    """Sign in to the host's calendar once, on your own computer, and print the refresh token to save
+    on the admin keys page. Nothing is written to disk."""
+    import getpass
+    import http.server
+    import secrets as _secrets
+    import webbrowser
+    from urllib.parse import parse_qs, urlparse
+
+    from gtm.booking import connect_url, exchange_code
+    client_id = args.client_id or input("OAuth client ID: ").strip()
+    client_secret = getpass.getpass("OAuth client secret (hidden): ").strip()
+    host = "127.0.0.1" if args.provider == "google" else "localhost"
+    redirect = f"http://{host}:{args.port}"
+    state = _secrets.token_urlsafe(16)
+    got: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            q = parse_qs(urlparse(self.path).query)
+            if "code" not in q and "error" not in q:
+                self.send_response(404)
+                self.end_headers()
+                return
+            got.update({k: v[0] for k, v in q.items()})
+            ok = got.get("state") == state and "code" in got
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(("Signed in. You can close this tab and go back to the terminal." if ok
+                              else "Sign-in did not complete. Go back to the terminal.").encode())
+
+        def log_message(self, *a):
+            pass
+
+    url = connect_url(args.provider, client_id, redirect, state, tenant=args.tenant)
+    print(f"Open this page and sign in with the calendar the meetings go on:\n\n{url}\n")
+    webbrowser.open(url)
+    with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
+        while not got:
+            server.handle_request()
+    if got.get("state") != state:
+        raise SystemExit("The sign-in answer did not match this request; run the command again.")
+    if "error" in got:
+        raise SystemExit(f"Sign-in refused: {got.get('error')}: {got.get('error_description', '')}")
+    token = exchange_code(args.provider, client_id, client_secret, got["code"], redirect, tenant=args.tenant)
+    prefix = "GOOGLE_CALENDAR" if args.provider == "google" else "MS_CALENDAR"
+    suffix = f"_{args.client.upper().replace('-', '_')}" if args.client else ""
+    print("Save these on the admin keys page (app.layveo.com/admin/keys):\n")
+    print(f"  {prefix}_CLIENT_ID{suffix}      = {client_id}")
+    print(f"  {prefix}_CLIENT_SECRET{suffix}  = (the secret you just typed)")
+    print(f"  {prefix}_REFRESH_TOKEN{suffix}  = {token}")
+    if args.provider == "microsoft" and args.tenant != "common":
+        print(f"  MS_CALENDAR_TENANT{suffix}     = {args.tenant}")
+
+
+def cmd_calendar_check(args, settings: Settings) -> None:
+    """Read the client's calendar with the saved keys and show the times the agent would offer."""
+    from datetime import datetime, timedelta, timezone
+
+    from gtm.autopilot import load_settings
+    from gtm.booking import calendar_from_env, find_slots
+    store = ClientStore(settings.data_dir, args.client)
+    rules = load_settings(store).booking
+    cal = calendar_from_env(rules, args.client)
+    if cal is None:
+        raise SystemExit(f"No {rules.calendar} calendar keys for {args.client}: run `gtm calendar-connect`.")
+    now_at = datetime.now(timezone.utc)
+    busy = cal.busy(now_at, now_at + timedelta(days=rules.days_ahead + 1))
+    print(f"Booking is {'ON' if rules.enabled else 'OFF'} for {args.client} ({rules.calendar}, "
+          f"{rules.host_timezone}, {rules.working_hours}). {len(busy)} busy blocks in the next "
+          f"{rules.days_ahead} days.")
+    minutes = rules.meeting_minutes or 30
+    for s in find_slots(busy, rules, now_at=now_at, minutes=minutes, lead_tz=args.lead_tz, count=args.count):
+        print(f"  {s.label(args.lead_tz or rules.host_timezone)}  ({s.id})")
+
+
 def cmd_meeting(args, settings: Settings) -> None:
     """A person records how a booked meeting went: held, no-show or cancelled."""
     from datetime import datetime, timezone
@@ -568,6 +645,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("report", help="Results for the last N days: meetings, replies, pipeline.")
     s.add_argument("client"); s.add_argument("--days", type=int, default=7)
     s.add_argument("--tz", default="UTC"); s.set_defaults(func=cmd_report)
+    s = sub.add_parser("calendar-connect", help="Sign in to the host's calendar once and print the keys.")
+    s.add_argument("provider", choices=["google", "microsoft"]); s.add_argument("--client", default="")
+    s.add_argument("--client-id", default=""); s.add_argument("--tenant", default="common")
+    s.add_argument("--port", type=int, default=8765); s.set_defaults(func=cmd_calendar_connect)
+    s = sub.add_parser("calendar-check", help="Show the free times the agent would offer for a client.")
+    s.add_argument("client"); s.add_argument("--lead-tz", default=None)
+    s.add_argument("--count", type=int, default=6); s.set_defaults(func=cmd_calendar_check)
     s = sub.add_parser("meeting", help="Record how a booked meeting went.")
     s.add_argument("client"); s.add_argument("email"); s.add_argument("outcome", choices=["held", "no-show", "cancelled"])
     s.add_argument("--by", required=True); s.set_defaults(func=cmd_meeting)

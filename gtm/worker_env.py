@@ -18,6 +18,8 @@ import httpx2 as httpx
 
 AUDIENCE = "gtm-engine-worker"
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,80}$")
+# Values never shown in a job log: API keys, OAuth client secrets and refresh tokens, passwords, mailboxes.
+SECRET_NAME = re.compile(r"API_KEY|SECRET|TOKEN|PASSWORD|MAILBOXES")
 
 
 def _oidc_token() -> str:
@@ -48,12 +50,27 @@ def fetch() -> dict[str, str]:
     return {k: v for k, v in values.items() if NAME.match(k) and v and "\n" not in v}
 
 
+def masks(values: dict[str, str]) -> list[str]:
+    """Every value to hide in the job log: whole secret values, and each password inside MAILBOXES."""
+    import json
+    out = []
+    for name, value in values.items():
+        if not SECRET_NAME.search(name):
+            continue
+        out.append(value)
+        if name.startswith("MAILBOXES"):
+            try:
+                out += [str(b["password"]) for b in json.loads(value) if isinstance(b, dict) and b.get("password")]
+            except (ValueError, TypeError):
+                pass
+    return out
+
+
 def main() -> None:
     values = fetch()
     target = os.environ.get("GITHUB_ENV")
-    for name, value in values.items():
-        if name.endswith("API_KEY") or "_API_KEY_" in name:
-            print(f"::add-mask::{value}")          # never shown in the job log
+    for value in masks(values):
+        print(f"::add-mask::{value}")              # never shown in the job log
     if target:
         with open(target, "a") as f:
             for name, value in values.items():
