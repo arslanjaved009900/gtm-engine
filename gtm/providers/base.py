@@ -28,6 +28,9 @@ class EnrichResult:
     credits_spent: int = 0                                 # the brief's data credits (Apollo)
     skipped: set[str] = field(default_factory=set)         # not looked up (budget, limits): retry later
     verifications: dict[str, Verification] = field(default_factory=dict)  # checked by the provider
+    # lead key -> who the provider says the person is (first_name, last_name, linkedin_url, title): fills in
+    # what the lead does not know yet, such as a surname the people search masked
+    people: dict[str, dict] = field(default_factory=dict)
     note: str = ""
 
 

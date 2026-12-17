@@ -140,7 +140,8 @@ class Pipeline:
         for rounds in range(1, self.settings.max_revision_rounds + 2):
             seq = write_sequence(self.llm, self.settings, brain, cicp, brief, previous=seq, critique=critique,
                                  steps=email_steps_used(load_tree(self.store.dir / "campaigns" / campaign)),
-                                 signals=uses_signals(self.store.dir / "campaigns" / campaign))
+                                 signals=uses_signals(self.store.dir / "campaigns" / campaign),
+                                 company=self.company_knowledge())
             critique = critique_sequence(self.llm, self.settings, seq, brain, cicp, brief)
             verdict = judge(critique, self.settings)
             log.info("Copy round %d: %s", rounds, "pass" if verdict.passed else "; ".join(verdict.reasons))
@@ -169,7 +170,8 @@ class Pipeline:
         seq = self.store.load("sequence", Sequence, campaign=campaign)
         champion = next(v for v in seq.variants if v.variant_id == champion_id)
         draft: Challenger = write_challenger(self.llm, self.settings, brain, cicp, brief, seq, champion, next_test,
-                                             results=results, learnings=learnings, feedback=feedback)
+                                             results=results, learnings=learnings, feedback=feedback,
+                                             company=self.company_knowledge())
         from gtm.capacity import next_variant_id
         v = draft.variant
         steps = [s.model_copy(update={"day_offset": c.day_offset})
@@ -241,7 +243,8 @@ class Pipeline:
         copy, issues = None, None
         for _ in range(self.settings.max_revision_rounds + 1):
             copy = write_linkedin(self.llm, self.settings, brain, cicp, brief, seq, previous=copy, issues=issues,
-                                  keys=keys, signals=uses_signals(self.store.dir / "campaigns" / campaign))
+                                  keys=keys, signals=uses_signals(self.store.dir / "campaigns" / campaign),
+                                  company=self.company_knowledge())
             issues = check_linkedin(copy, brain=brain, seq=seq)
             if not any(i.severity == "block" for i in issues):
                 break
@@ -270,6 +273,15 @@ class Pipeline:
         brief = CampaignBrief.model_validate(self.store.read_brief(campaign))
         extra = instructions_text(self.store.dir / "campaigns" / campaign)
         return brief.model_copy(update={"notes": f"{brief.notes}\n\n{extra}".strip()}) if extra else brief
+
+    def company_knowledge(self):
+        """The client's Company knowledge (knowledge/company.json from the app), compact; None when absent."""
+        from gtm.knowledge import company_knowledge
+        try:
+            return company_knowledge(self.store.dir)
+        except Exception as exc:  # noqa: BLE001 - the writing goes on without it
+            log.warning("Could not read the company knowledge: %s", exc)
+            return None
 
     def _instructions(self, campaign: str) -> str:
         from gtm.agentspec import instructions_text
@@ -314,6 +326,24 @@ class Pipeline:
         builder, icp, brief = self._list_builder(campaign, scout)
         return builder.run(icp.search_filters, brief, limit, enrich=not scout, search=search)
 
+    def enrich_found(self, campaign: str) -> ListReport:
+        """Email lookup and verification for the people this campaign already found, with no search and no AI
+        (the Anthropic account is out of credit). Needs no campaign target: the people kept in the preview get
+        their emails first. Where this client's list normally scores people before paying for their emails
+        (a company-data source is set), only people already scored (or kept by the client) are looked up."""
+        builder, _, brief = self._list_builder(campaign, scout=False, ai=False)
+        only_scored = getattr(self._need_providers(), "companies", None) is not None
+        ls = self.lead_store(campaign)
+        leads = ls.load()
+        report = ListReport()
+        builder.enrich(leads, brief.max_enrichment_credits, report, only_scored=only_scored)
+        ls.save(leads)
+        builder.verify(leads, brief.allow_catch_all, report)
+        ls.save(leads)
+        self._emit("list.enriched_without_ai", campaign, "list_builder", enriched=report.enriched,
+                   verified=report.verified, no_email=report.no_email, waiting=report.waiting)
+        return report
+
     def enrich_new(self, campaign: str, leads: list[Lead]) -> ListReport:
         """Email lookup (the enrichers' waterfall, under the brief's credit cap) and verification for leads
         found outside the search, such as the Signal Scout's. Changes the leads in place; saves nothing."""
@@ -323,13 +353,17 @@ class Pipeline:
         builder.verify(leads, brief.allow_catch_all, report)
         return report
 
-    def _list_builder(self, campaign: str, scout: bool) -> tuple[ListBuilder, CampaignICP, CampaignBrief]:
+    def _list_builder(self, campaign: str, scout: bool,
+                      ai: bool = True) -> tuple[ListBuilder, CampaignICP | None, CampaignBrief]:
+        """`ai=False`: no scoring step, and no approved target needed (only enrichment of people found)."""
         from gtm.agentspec import never_contact
         from gtm.sequence import needs_email_copy
-        self.store.require_approved("campaign_icp", campaign, gate="G1")
+        if ai:
+            self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
         brief = self._brief(campaign)
-        icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
+        icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign) \
+            if ai or self.store.versions("campaign_icp", campaign) else None
         try:
             excluded = self.store.load("general_icp", GeneralICP).excluded_domains
         except FileNotFoundError:
@@ -349,7 +383,7 @@ class Pipeline:
             # Score first when a company-data source fills the facts; otherwise score after verification.
             # The segment check always scores, facts or not: deciding is its whole point.
             prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
-            if scout or getattr(p, "companies", None) is not None else None,
+            if ai and (scout or getattr(p, "companies", None) is not None) else None,
             unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign),
             blocked=set(never_contact(self.store.dir / "campaigns" / campaign)))
         return builder, icp, brief
@@ -404,8 +438,21 @@ class Pipeline:
         self._emit("list.prequalified", campaign, "qualifier", **report.__dict__)
         return report
 
-    def qualify(self, campaign: str) -> QualifyReport:
-        """Qualifier: score verified leads against the campaign ICP; keep those above the bar."""
+    def qualify(self, campaign: str, ai: bool = True) -> QualifyReport:
+        """Qualifier: score verified leads against the campaign ICP; keep those above the bar. With `ai`
+        False (the Anthropic account is out of credit) only people already scored, or kept by the client,
+        move on; the others stay verified until they can be scored."""
+        if not ai:
+            ls, report = self.lead_store(campaign), QualifyReport()
+            leads = ls.load()
+            for lead in leads:
+                if lead.status == "verified" and lead.fit_score is not None:
+                    lead.move("qualified")
+                    report.assessed += 1
+                    report.qualified += 1
+            if report.qualified:
+                ls.save(leads)
+            return report
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         icp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
         brief = self._brief(campaign)
@@ -461,6 +508,7 @@ class Pipeline:
         ls.save(leads)
         notes_dir = ls.dir / "research"
         notes_dir.mkdir(parents=True, exist_ok=True)
+        company = self.company_knowledge()
         report = ResearchReport()
         ruled_out = sum(1 for lead in leads if lead.status == "rejected" and (lead.reject_reason or "").startswith("research:"))
         passed = sum(1 for lead in leads if lead.status in ("researched", "uploaded"))
@@ -476,7 +524,8 @@ class Pipeline:
                 notes = research_account(self.llm, self.settings, group[0], icp, brain)
                 notes_path.write_text(notes)
             report.accounts += 1
-            result = personalize(self.llm, self.settings, group, notes, seq.personalization_variables, icp)
+            result = personalize(self.llm, self.settings, group, notes, seq.personalization_variables, icp,
+                                 company=company)
             by_key = {r.lead_key: r for r in result.leads}
             for lead in group:
                 why = (getattr(by_key.get(lead.key), "exclude_reason", "") or "").strip()

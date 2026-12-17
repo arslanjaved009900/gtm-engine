@@ -16,7 +16,8 @@ channels.json, an `agent.json`:
      "preview": {"kept": [lead], "rejected": [{"lead", "reason"}]}}
 
 The app owns agent.json; the engine never writes it. The engine keeps `agent_state.json` (the ICP hash it
-derived from, whether the preview was seeded, a pending "find more leads"), and for every campaign writes
+derived from, whether the preview was seeded, a pending "find more leads", and each run `waiting`: what the
+agent waits for, in the run report's plain sentences, with `waiting_at`), and for every campaign writes
 `stats.json` (the Agents list's numbers and a 90-day daily series) and appends to `activity.jsonl` (the last
 500 events). For agents it also proposes actions in `suggestions.json` and works through `requests.json`.
 
@@ -31,7 +32,9 @@ What an agent changes, compared with a campaign the Strategist planned:
    the ICP Strategist (with the business profile) only writes the rest. It is approved by "wizard". A new
    ICP in agent.json (its hash changes) derives a new version.
 2. Preview: the kept leads are first in the list; the rejected ones, and anyone rejected in approvals, are
-   never contacted. Exclusions and rejection reasons become disqualifiers.
+   never contacted. Exclusions and rejection reasons become disqualifiers, and a kept lead whose company
+   plainly matches an exclusion is rejected with that reason. A kept lead carries its Apollo id (bulk match
+   finds it by id) and LinkedIn URL; a surname Apollo masked ("We***s") is treated as unknown.
 3. Switches: `outreach` off (also a missing or unreadable agent.json) means nothing goes out on any channel:
    the email platform's campaign is paused, outreach steps and LinkedIn wait, answers stay drafts. `sourcing`
    off means no search and no list growth: people already found are still enriched, checked and prepared.
@@ -59,7 +62,7 @@ import os
 import re
 from pathlib import Path
 
-from gtm.leads import Lead, LeadStore, jsonl_lines, now
+from gtm.leads import Lead, LeadStore, jsonl_lines, now, real_name
 
 log = logging.getLogger(__name__)
 
@@ -312,7 +315,8 @@ def person_keys(*, name: str = "", company: str = "", domain: str = "", email: s
     pid = public_identifier(linkedin_url)
     if pid:
         keys.add("li:" + pid.lower())
-    who, where = _norm(name), _domain(domain) or _norm(company)
+    who = _norm(" ".join(w for w in str(name or "").split() if "*" not in w))   # a masked surname is unknown
+    where = _domain(domain) or _norm(company)
     if who and where:
         keys.add(f"name:{who}|{where}")
         if domain and _norm(company):
@@ -481,22 +485,88 @@ def ensure_icp(ap, name: str, cs, feedback: str = "") -> bool | None:
 
 
 # --------------------------------------------------------------------------- each run
-def _lead_from_preview(p: dict) -> Lead:
+KEPT = "kept by you in the preview"
+EXCLUDED_PREFIX = "matches your exclusion"
+
+
+def _lead_from_preview(p: dict, apollo: bool = False) -> Lead:
+    """A preview lead (or a row of the person's own list) as a lead. `apollo`: the preview came from Apollo's
+    people search, so a bare `id` is the Apollo person id: bulk match finds the person by it. A surname Apollo
+    masked ("We***s") is unknown: it is left empty, and enrichment fills in the real one."""
     name = str(p.get("name") or "").strip()
     first, _, last = name.partition(" ")
-    src, sid = str(p.get("source") or ""), str(p.get("source_id") or p.get("id") or "")
+    first = str(p.get("first_name") or "").strip() or first
+    last = real_name(str(p.get("last_name") or "").strip() or last.strip())
+    src = str(p.get("source") or "").strip().lower()
+    sid = str(p.get("source_id") or p.get("apollo_id") or p.get("id") or "").strip()
+    if apollo and sid and not src:
+        src = "apollo"
     if not (src and sid):
         ident = sorted(preview_keys(p)) or [json.dumps(p, sort_keys=True)]
         src, sid = "preview", hashlib.sha1(ident[0].encode()).hexdigest()[:16]
     info = {k: str(p[k]) for k in ("industry", "employees") if p.get(k) not in (None, "")}
     if "employees" in info:
         info["estimated_num_employees"] = info["employees"]
-    return Lead(key=f"{src}:{sid}", source=src, source_id=sid, first_name=first, last_name=last.strip(),
-                title=str(p.get("title") or ""), linkedin_url=str(p.get("linkedin_url") or ""),
+    return Lead(key=f"{src}:{sid}", source=src, source_id=sid, first_name=first, last_name=last,
+                title=str(p.get("title") or ""), linkedin_url=str(p.get("linkedin_url") or "").strip(),
                 location=str(p.get("location") or ""), company_name=str(p.get("company") or ""),
                 company_domain=_domain(p.get("domain") or ""), company_info=info,
-                email=str(p.get("email") or "").strip().lower(), fit_score=100,
-                fit_reasons=["kept by you in the preview"])
+                email=str(p.get("email") or "").strip().lower(), fit_score=100, fit_reasons=[KEPT])
+
+
+def kept_by_person(lead: Lead) -> bool:
+    """A lead the person kept in the preview or brought in their own list (not one the search found)."""
+    return KEPT in (lead.fit_reasons or []) or lead.source == "preview"
+
+
+# Words that say nothing about what kind of company an exclusion means.
+EXCLUSION_STOP = frozenset("""a an and or the of for with without in on at to by from any all no not non than less
+more fewer under over who that which whose their our us we is are be been being companies company businesses
+business firms firm organizations organisations organization organisation orgs org people person persons team
+teams like such as e g eg etc other others competitor competitors competing current existing customer customers
+client clients own anyone based small large big mid sized size employees employee staff headcount revenue
+type types kind kinds sort only also just very really including include includes e.g i.e""".split())
+
+
+def _stem(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _words(text: str) -> list[str]:
+    return [_stem(w) for w in re.findall(r"[a-z][a-z0-9]*", str(text or "").lower())]
+
+
+def excluded_by(texts: list[str], exclusions: list[str]) -> str:
+    """The exclusion one of `texts` (a company name, an industry) plainly falls under, or ''. Conservative:
+    a short exclusion ("Agencies", "Marketing agencies") matches on its one significant word when it has
+    only one; anything longer needs two of its significant words in the same text, so "Outbound and lead
+    generation agencies (competitors)" catches "Lead Generation Hubs" but not "Northwind Lead Analytics"."""
+    for exc in exclusions:
+        plain = re.sub(r"\([^)]*\)", " ", str(exc or ""))           # "(competitors)" explains, it doesn't name
+        sig = {w for w in _words(plain) if w not in EXCLUSION_STOP and len(w) > 2}
+        if not sig:
+            continue
+        need = 1 if len(sig) == 1 and len(plain.split()) <= 2 else 2
+        if need == 1 and len(next(iter(sig))) < 4:
+            continue
+        for text in texts:
+            if len(sig & set(_words(text))) >= need:
+                return str(exc).strip()
+    return ""
+
+
+def exclusion_hit(lead: Lead, exclusions: list[str]) -> str:
+    """Why a lead the person kept must not be contacted after all: its company matches one of the agent's own
+    exclusions ('' when it does not)."""
+    if not exclusions:
+        return ""
+    texts = [lead.company_name, str((lead.company_info or {}).get("industry") or "")]
+    hit = excluded_by([t for t in texts if t.strip()], exclusions)
+    return f"{EXCLUDED_PREFIX}: {hit}" if hit else ""
 
 
 SEED_LEADS = "seed_leads.jsonl"
@@ -528,8 +598,9 @@ def seed_preview(ap, name: str, spec: dict) -> int:
     st = state(cdir)
     if st.get("preview_seeded"):
         return 0
-    kept = [*_preview(spec)[0], *seed_list(cdir)]
+    kept = [(p, True) for p in _preview(spec)[0]] + [(p, False) for p in seed_list(cdir)]
     blocked = never_contact(cdir)
+    exclusions = person_icp(spec)["exclusions"]
     try:
         excluded = ap.store.load("general_icp", GeneralICP).excluded_domains
     except FileNotFoundError:
@@ -547,23 +618,40 @@ def seed_preview(ap, name: str, spec: dict) -> int:
         if d.is_dir():
             for x in (leads if d == cdir else LeadStore(d).load()):
                 known |= lead_keys(x) | {x.key}
-    added = []
-    for p in kept:
-        lead = _lead_from_preview(p)
+    added, excluded = [], []
+    for p, from_apollo in kept:
+        lead = _lead_from_preview(p, apollo=from_apollo)
         ids = lead_keys(lead) | {lead.key}
         if ids & known or ids & set(blocked) or sup.blocks(lead) or not (lead.first_name and
                                                                          (lead.company_domain or lead.linkedin_url or lead.email)):
             continue
         known |= ids
+        why = exclusion_hit(lead, exclusions)
+        if why:                                     # the agent's own exclusions win over the keyword preview
+            lead.reject(why[:300])
+            excluded.append(lead)
+            continue
         added.append(lead)
         record_lead_decision(cdir, lead, lead_keys(lead), "approved", by="preview")
-    if added:
-        store.save([*added, *leads])
+    if added or excluded:
+        store.save([*added, *excluded, *leads])
     save_state(cdir, {**state(cdir), "preview_seeded": now(), "preview_added": len(added)})
     if added:
         ap.report.actions.append(f"{name}: {len(added)} leads you kept in the preview start the list")
         ap._emit("agent.preview_seeded", name, added=len(added), kept=len(kept))
+    if excluded:
+        _excluded_note(ap, name, excluded)
     return len(added)
+
+
+def _excluded_note(ap, name: str, leads: list[Lead]) -> None:
+    n = len(leads)
+    ap.report.actions.append(f"{name}: left out {n} kept lead{'s' if n != 1 else ''} that match your exclusions")
+    activity(_cdir(ap.store.dir, name), "leads_excluded",
+             f"{n} lead{'s' if n != 1 else ''} left out: {'they match' if n != 1 else 'it matches'} your exclusions",
+             "; ".join(f"{x.company_name or x.company_domain} ({x.reject_reason[len(EXCLUDED_PREFIX) + 2:]})"
+                       for x in leads[:5]))
+    ap._emit("agent.leads_excluded", name, count=n)
 
 
 def _sync_brief(ap, name: str, spec: dict) -> None:
@@ -582,14 +670,16 @@ def _sync_brief(ap, name: str, spec: dict) -> None:
         (cdir / "brief.yaml").write_text(json.dumps(want, indent=2))
 
 
-def _drop_blocked(ap, name: str) -> None:
-    """People the person rejected never get a touch: leave them out of the list (unless already contacted)."""
+def _drop_blocked(ap, name: str, spec: dict | None = None) -> None:
+    """People the person rejected never get a touch: leave them out of the list (unless already contacted).
+    So are people they kept (or listed) whose company plainly matches one of the agent's exclusions."""
     from gtm.approvals import lead_approvals
     cdir = _cdir(ap.store.dir, name)
     gate = ContactGate(cdir)
     decisions = lead_approvals(cdir)
+    exclusions = person_icp(spec if spec is not None else (load(cdir) or {}))["exclusions"]
     store = LeadStore(cdir)
-    leads, dropped = store.load(), 0
+    leads, dropped, excluded = store.load(), 0, []
     for lead in leads:
         if lead.status in ("rejected", "uploaded"):
             continue
@@ -599,12 +689,19 @@ def _drop_blocked(ap, name: str) -> None:
         elif (decisions.get(lead.key) or {}).get("status") == "rejected":
             r = decisions[lead.key].get("reason") or ""
             why = f"{DROPPED_PREFIX} in approvals" + (f": {r}" if r else "")
+        elif kept_by_person(lead) and (hit := exclusion_hit(lead, exclusions)):
+            lead.reject(hit[:300])
+            excluded.append(lead)
+            continue
         if why:
             lead.reject(why[:300])
             dropped += 1
-    if dropped:
+    if dropped or excluded:
         store.save(leads)
+    if dropped:
         ap.report.actions.append(f"{name}: left out {dropped} people you rejected")
+    if excluded:
+        _excluded_note(ap, name, excluded)
 
 
 def _ask_for_leads(ap, name: str) -> None:
@@ -673,7 +770,7 @@ def sync(ap) -> None:
                 ap._put(name, cs)
             _sync_brief(ap, name, spec)
             seed_preview(ap, name, spec)
-            _drop_blocked(ap, name)
+            _drop_blocked(ap, name, spec)
             if settings(spec)["check_each_lead"]:
                 _ask_for_leads(ap, name)
             if paused(cdir):
@@ -683,6 +780,41 @@ def sync(ap) -> None:
         except Exception as exc:  # noqa: BLE001
             log.exception("Agent set-up for %s failed", name)
             ap.report.errors.append(f"{name}: agent set-up: {type(exc).__name__}: {exc}"[:300])
+
+
+# --------------------------------------------------------------------------- what each agent waits for
+WAITING_MAX = 6
+
+
+def waiting_for(ap, name: str) -> list[str]:
+    """The reasons this agent waits, in the run report's own words: first what every agent waits for (out of
+    AI credit, a spending limit), then its own lines ("<name>: ..." without the name) and lines that name it.
+    Deduplicated, at most WAITING_MAX."""
+    own_prefix = f"{name}: "
+    names_it = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
+    shared = list(getattr(ap, "shared_waiting", []) or [])
+    out = list(shared)
+    for line in dict.fromkeys(ap.report.waiting):
+        if line in shared:
+            continue
+        if line.startswith(own_prefix):
+            out.append(line[len(own_prefix):])
+        elif names_it.search(line):
+            out.append(line)
+    return list(dict.fromkeys(x.strip() for x in out if x and x.strip()))[:WAITING_MAX]
+
+
+def write_waiting(ap) -> None:
+    """Each run, every agent's agent_state.json gets `waiting` (what it waits for now, [] when nothing) and
+    `waiting_at`, for the app to show; the file's other keys are kept."""
+    for name in ap.campaigns():
+        cdir = _cdir(ap.store.dir, name)
+        if not is_agent(cdir):
+            continue
+        try:
+            save_state(cdir, {**state(cdir), "waiting": waiting_for(ap, name), "waiting_at": now()})
+        except Exception as exc:  # noqa: BLE001 - the page's note must never stop a run
+            log.warning("Could not write what %s waits for: %s", name, exc)
 
 
 # --------------------------------------------------------------------------- activity.jsonl

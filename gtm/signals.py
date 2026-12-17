@@ -1188,8 +1188,19 @@ def _one(ap, name: str, client, book, accs: list[dict], t: datetime, known: Know
     brief = ap.pipe._brief(name)
 
     def qualify(leads: list[Lead]) -> None:
+        """Scored by the Qualifier; out of AI credit, they stay unscored and are tried again tomorrow."""
+        from gtm.llm import is_out_of_credit
+        if getattr(ap, "no_ai", ""):
+            ap._ai_wait(name, "scoring the people its signals found")
+            return
         ap._check_budget()
-        ap.pipe._prequalify(name, icp, brief, leads)
+        try:
+            ap.pipe._prequalify(name, icp, brief, leads)
+        except Exception as exc:
+            if not is_out_of_credit(exc) or not hasattr(ap, "_out_of_credit"):
+                raise
+            ap._out_of_credit("signals")
+            ap._ai_wait(name, "scoring the people its signals found")
 
     scout = Scout(campaign_dir=cdir, spec=spec, client=client, book=book, accounts=pool, at=t, known=known,
                   room=n, qualify=qualify, enrich=enrich)

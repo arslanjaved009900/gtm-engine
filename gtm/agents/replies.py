@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from gtm.agents.base import block, skill
+from gtm.agents.base import block, company_block, skill
 from gtm.config import Settings
 from gtm.llm import LLM
 from gtm.schemas import BusinessBrain, FollowUpDraft, ReplyDecisions
 
 
-def handle_replies(llm: LLM, settings: Settings, brain: BusinessBrain, replies: list[dict]) -> ReplyDecisions:
+def handle_replies(llm: LLM, settings: Settings, brain: BusinessBrain, replies: list[dict],
+                   company=None) -> ReplyDecisions:
+    """`company`: the client's Company knowledge (gtm/knowledge.py), next to the business brain."""
     prompt = "\n\n".join([
         block("business_brain", brain),
+        *company_block(company),
         block("replies", replies),
         "Classify every reply and write the answer where one is needed. "
         "Return one decision per reply, using its reply_id.",

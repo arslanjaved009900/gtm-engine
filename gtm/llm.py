@@ -43,6 +43,30 @@ class LLMError(RuntimeError):
     """The model did not produce a usable answer (refusal, truncation, bad output)."""
 
 
+CREDIT_TEXT = "credit balance is too low"     # what the Anthropic API says when the account has no credit
+OUT_OF_CREDIT = f"the Anthropic account is out of credit ({CREDIT_TEXT})"
+
+
+class OutOfCredit(RuntimeError):
+    """The Anthropic account has no credit left. Every AI step waits until it is topped up; the rest of the
+    run (finding and checking leads, approved outreach) goes on. Not an LLMError: nothing about the lead or
+    the task is wrong, so nothing may be marked failed because of it."""
+
+    def __init__(self, message: str = OUT_OF_CREDIT):
+        super().__init__(message)
+
+
+def is_out_of_credit(exc: BaseException | None) -> bool:
+    """Whether an error (or what caused it) is the Anthropic account running out of credit."""
+    for _ in range(6):
+        if exc is None:
+            return False
+        if isinstance(exc, OutOfCredit) or CREDIT_TEXT in str(exc).lower():
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 class LLM(Protocol):
     def structured(self, *, system: str, prompt: str, schema: type[T], effort: str) -> T: ...
 
@@ -81,6 +105,15 @@ class ClaudeLLM:
         self.cost_by_task: Counter[str] = Counter()   # where the money went: "Assessments/claude-haiku-5-5"
         # Zero-arg client: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or an `ant auth login` profile.
         self.client = client or anthropic.Anthropic(timeout=settings.request_timeout_s)
+        self.out_of_credit = False   # once the API says so, every later call fails at once, without a request
+
+    def _no_credit(self, exc: BaseException) -> None:
+        """Turn the API's 'credit balance is too low' into OutOfCredit, and remember it for this run."""
+        if isinstance(exc, OutOfCredit):
+            raise exc
+        if is_out_of_credit(exc):
+            self.out_of_credit = True
+            raise OutOfCredit() from exc
 
     def _system(self, system: str) -> list[dict]:
         # Agent instructions are stable per agent, so mark them cacheable.
@@ -100,6 +133,15 @@ class ClaudeLLM:
         self.cost_by_task[f"{task}/{model}"] += cost
 
     def structured(self, *, system: str, prompt: str, schema: type[T], effort: str) -> T:
+        if self.out_of_credit:
+            raise OutOfCredit()
+        try:
+            return self._structured(system=system, prompt=prompt, schema=schema, effort=effort)
+        except Exception as exc:
+            self._no_credit(exc)
+            raise
+
+    def _structured(self, *, system: str, prompt: str, schema: type[T], effort: str) -> T:
         task = schema.__name__
         model, routed_effort = self.route(task, effort)
         try:
@@ -107,7 +149,7 @@ class ClaudeLLM:
                 response = self._parse(system, prompt, schema, routed_effort, model)
             return self._finish_structured(response, schema, model)
         except (LLMError, anthropic.BadRequestError) as exc:
-            if model == self.settings.model:
+            if model == self.settings.model or is_out_of_credit(exc):
                 raise
             # The cheaper model could not do it: escalate once to the default model.
             log.warning("%s on %s failed (%s); retrying on %s", task, model, exc, self.settings.model)
@@ -140,6 +182,15 @@ class ClaudeLLM:
         return parsed
 
     def research(self, *, system: str, prompt: str, effort: str, task: str = "research") -> str:
+        if self.out_of_credit:
+            raise OutOfCredit()
+        try:
+            return self._research(system=system, prompt=prompt, effort=effort, task=task)
+        except Exception as exc:
+            self._no_credit(exc)
+            raise
+
+    def _research(self, *, system: str, prompt: str, effort: str, task: str = "research") -> str:
         model, effort = self.route(task, effort)
         tools = LIGHT_WEB_TOOLS if task == "account_research" else WEB_TOOLS
         messages: list[dict] = [{"role": "user", "content": prompt}]

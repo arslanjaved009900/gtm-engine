@@ -303,7 +303,7 @@ def render(template: str, lead: Lead, sender_first: str, fallbacks: dict[str, st
     """Fill the placeholders the emails use. A missing value takes the variable's fallback, else nothing."""
     from gtm.checks import VAR_RE
     from gtm.signals import signal_line
-    values = {"first_name": lead.first_name, "last_name": lead.last_name, "company_name": lead.company_name,
+    values = {"first_name": lead.first_name, "last_name": lead.surname, "company_name": lead.company_name,
               "title": lead.title, "sender_first_name": sender_first, "sender_company": sender_company,
               "signal_line": signal_line(lead),
               **{k: v for k, v in lead.variables.items() if v}}
@@ -526,6 +526,14 @@ class LinkedInRunner:
                     if cat in NOT_A_REPLY or cat.startswith("follow_up") or r.get("status") == "followup":
                         continue
                     out.add(str(r.get("lead_email") or r.get("from") or "").lower())
+            for path in (self.dir / "campaigns").glob("*/replies_held.json"):   # read while out of AI credit
+                try:
+                    held = json.loads(path.read_text())
+                except ValueError:
+                    continue
+                for r in held.values() if isinstance(held, dict) else []:
+                    if isinstance(r, dict):
+                        out.add(str(r.get("lead_email") or r.get("from") or "").lower())
             self._replied = out
         return self._replied
 
@@ -601,7 +609,18 @@ class LinkedInRunner:
             if item:
                 new.setdefault(name, []).append(item)
         for name, items in new.items():
-            self._handle(name, items)
+            try:
+                self._handle(name, items)
+            except Exception as exc:
+                from gtm.llm import is_out_of_credit
+                if not is_out_of_credit(exc) or not hasattr(self.ap, "_out_of_credit"):
+                    raise
+                # Out of AI credit: the lead stays stopped as "replied", and the chat is read again next run.
+                self.ap._out_of_credit("linkedin replies")
+                for i in items:
+                    self.states[name][i["email"]]["check_chat"] = True
+                self.ap._ai_wait(name, f"answering {len(items)} LinkedIn repl{'y' if len(items) == 1 else 'ies'}")
+                continue
             for i in items:                            # read for good only once the reply is logged
                 self.states[name][i["email"]]["seen_ids"] = i.pop("seen")
         e["last_poll_at"] = _iso(t)
@@ -661,6 +680,9 @@ class LinkedInRunner:
         if not items:
             return
         rows = []
+        if getattr(ap, "no_ai", "") and ap.cfg.reply_mode != "off":
+            from gtm.llm import OutOfCredit
+            raise OutOfCredit()                         # read again once there is credit (see _poll)
         if ap.cfg.reply_mode == "off":                 # the Reply Handler is off: log, stop, nothing else
             rows = [{"reply_id": i["id"], "at": _iso(self.now()), "from": i["email"], "lead_email": i["email"],
                      "category": "unclassified", "summary": "", "answer": "", "needs_human": True,
@@ -686,7 +708,8 @@ class LinkedInRunner:
                         item["customer_instructions"] = told
                     prompt_items.append(item)
                 decisions = {d.reply_id: d for d in
-                             handle_replies(ap.pipe.llm, ap.pipe.settings, brain, prompt_items).decisions}
+                             handle_replies(ap.pipe.llm, ap.pipe.settings, brain, prompt_items,
+                                            company=ap.pipe.company_knowledge()).decisions}
                 for i in batch:
                     d = decisions.get(i["id"])
                     if d is None:

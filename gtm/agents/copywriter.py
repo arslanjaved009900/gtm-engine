@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from gtm.agents.base import block, skill
+from gtm.agents.base import block, company_block, skill
 from gtm.checks import SIGNAL_EXAMPLE
 from gtm.config import Settings
 from gtm.llm import LLM
@@ -20,11 +20,14 @@ SIGNAL_RULE = (
 
 def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                    brief: CampaignBrief, previous: Sequence | None = None,
-                   critique: Critique | None = None, steps: int = 0, signals: bool = False) -> Sequence:
+                   critique: Critique | None = None, steps: int = 0, signals: bool = False,
+                   company=None) -> Sequence:
     """`steps`: the campaign's outreach steps send emails 1..steps (0: no say, 3-4 as usual). `signals`: the
-    leads come from LinkedIn signals, and email 1 opens with {{signal_line}}."""
+    leads come from LinkedIn signals, and email 1 opens with {{signal_line}}. `company`: the client's Company
+    knowledge (gtm/knowledge.py), when there is one."""
     parts = [
         block("business_brain", brain),
+        *company_block(company),
         block("campaign_icp", campaign_icp),
         block("campaign_brief", brief),
     ]
@@ -50,10 +53,11 @@ def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
 
 def write_challenger(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                      brief: CampaignBrief, seq: Sequence, champion: Variant, next_test: str, *,
-                     results: dict, learnings: list[str], feedback: str = "") -> Challenger:
+                     results: dict, learnings: list[str], feedback: str = "", company=None) -> Challenger:
     """One new version to test against the champion, changing only the element `next_test` names."""
     parts = [
         block("business_brain", brain),
+        *company_block(company),
         block("campaign_icp", campaign_icp),
         block("campaign_brief", brief),
         block("champion", champion),
@@ -78,11 +82,12 @@ def write_challenger(llm: LLM, settings: Settings, brain: BusinessBrain, campaig
 def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                    brief: CampaignBrief, seq: Sequence | None, previous: LinkedInCopy | None = None,
                    issues: list[CritiqueIssue] | None = None, keys: list[str] | None = None,
-                   signals: bool = False) -> LinkedInCopy:
+                   signals: bool = False, company=None) -> LinkedInCopy:
     """The LinkedIn invitation note and messages, in the same voice and on the same proof as the emails.
     `seq` is None for a LinkedIn-only campaign; `keys` are the copy keys its outreach steps use."""
     parts = [
         block("business_brain", brain),
+        *company_block(company),
         block("campaign_icp", campaign_icp),
         block("campaign_brief", brief),
         block("email_sequence", seq if seq is not None else

@@ -11,6 +11,7 @@ Search is BM25 over words, with no external service: the corpus is small (one cl
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -115,3 +116,92 @@ class Knowledge:
         day = datetime.now(timezone.utc).date().isoformat()
         path.write_text(existing + f"- [ ] {question} ({lead}, {campaign}, {day})\n")
         return True
+
+
+# --------------------------------------------------------------------------- company knowledge
+COMPANY_JSON = "company.json"     # the app's "Company knowledge" (the app writes it; the engine only reads it)
+COMPANY_MD = "company.md"
+MAX_PRODUCTS = 3
+MAX_CUSTOMERS = 3
+MAX_ITEMS = 4                     # pain points or features per product
+MAX_TEXT = 300                    # characters per value
+MAX_MD = 2500                     # characters of company.md when company.json is missing or unreadable
+
+
+def _text(value, limit: int = MAX_TEXT) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    value = " ".join(value.split())
+    return value if len(value) <= limit else value[:limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _texts(value) -> list[str]:
+    if isinstance(value, str):
+        value = [x for x in re.split(r"\n|;|•", value)]
+    if not isinstance(value, list):
+        return []
+    out = [_text(x, 200) for x in value]
+    return [x for x in out if x][:MAX_ITEMS]
+
+
+def _dicts(value) -> list[dict]:
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def company_knowledge(client_dir: Path) -> dict | str | None:
+    """A compact version of the client's Company knowledge for the Copywriter, the Personalizer and the Reply
+    Handler: its products (value proposition, pain points, key features), up to three customer results and the
+    ideal customer in a line. From knowledge/company.json; a short excerpt of knowledge/company.md when the
+    JSON is missing or unreadable; None when there is neither (or nothing useful in them)."""
+    folder = Path(client_dir) / "knowledge"
+    try:
+        data = json.loads((folder / COMPANY_JSON).read_text()) if (folder / COMPANY_JSON).is_file() else None
+    except (ValueError, OSError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, dict):
+        out: dict = {}
+        company = data.get("company")
+        if isinstance(company, dict):
+            facts = {k: _text(company.get(k)) for k in ("name", "website", "industry", "size")}
+            facts = {k: v for k, v in facts.items() if v}
+            if facts:
+                out["company"] = facts
+        elif _text(company):
+            out["company"] = {"name": _text(company)}
+        products = []
+        for p in _dicts(data.get("products"))[:MAX_PRODUCTS]:
+            row = {"name": _text(p.get("name"), 120), "value_proposition": _text(p.get("value_proposition")),
+                   "pain_points": _texts(p.get("pain_points")), "features": _texts(p.get("features"))}
+            row = {k: v for k, v in row.items() if v}
+            if set(row) - {"name"}:
+                products.append(row)
+        if products:
+            out["products"] = products
+        customers = []
+        for c in _dicts(data.get("customers")):
+            result = _text(c.get("result"))
+            if not result:
+                continue
+            row = {"name": _text(c.get("name"), 120), "industry": _text(c.get("industry"), 120), "result": result}
+            customers.append({k: v for k, v in row.items() if v})
+            if len(customers) >= MAX_CUSTOMERS:
+                break
+        if customers:
+            out["customer_results"] = customers
+        icp = data.get("icp")
+        if isinstance(icp, dict):
+            icp = "; ".join(f"{k}: {_text(v, 160) if not isinstance(v, list) else ', '.join(_texts(v))}"
+                            for k, v in icp.items() if (_text(v, 160) if not isinstance(v, list) else _texts(v)))
+        if _text(icp):
+            out["ideal_customer"] = _text(icp, 400)
+        if set(out) - {"company"}:
+            return out
+    try:
+        md = (folder / COMPANY_MD).read_text(errors="replace").strip() if (folder / COMPANY_MD).is_file() else ""
+    except OSError:
+        md = ""
+    if md:
+        return md if len(md) <= MAX_MD else md[:MAX_MD].rsplit("\n", 1)[0] + "\n…"
+    return None

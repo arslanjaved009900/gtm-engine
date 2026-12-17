@@ -11,7 +11,7 @@ from gtm.schemas import Assessments, CampaignICP, LeadAssessment
 
 
 def lead_row(lead: Lead) -> dict:
-    return {"key": lead.key, "name": f"{lead.first_name} {lead.last_name}".strip(), "title": lead.title,
+    return {"key": lead.key, "name": f"{lead.first_name} {lead.surname}".strip(), "title": lead.title,
             "seniority": lead.seniority, "location": lead.location, "company": lead.company_name,
             "domain": lead.company_domain, **lead.company_info}
 

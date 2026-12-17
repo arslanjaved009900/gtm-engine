@@ -34,6 +34,13 @@ run ("off"); see AGENT_MODES. With the autopilot switched off, every agent that 
 manual: the agents still answer replies (per the Reply Handler's mode) and protect the inboxes, and do
 anything else only when a person tells them to go ahead in the chat.
 
+Out of AI credit (the Anthropic account says its credit balance is too low): the run goes on without AI.
+Seeding, email lookups and checks of people already found (within the credit budget), Signal Scout searches,
+outreach steps and launches whose copy is already written and approved, and drafts a person approved all
+run; scoring, research and personalisation, writing and reviewing targets and copy, the team chat, planning
+and the Reply Handler wait (new email replies are held, and their leads get no further step). The report
+names every AI step that waits.
+
 Hard limits stay in code whatever the settings say: Deliverability Guardian caps, credit caps,
 suppression, verified emails only, and the run's Claude budget and time limit.
 
@@ -271,6 +278,20 @@ class OutOfBudget(Exception):
     """The run's Claude budget or time limit is used up; the next run continues."""
 
 
+# The Anthropic account is out of credit: the AI steps wait, everything else in the run goes on.
+AI_CREDIT = "the Anthropic account to have credit again"
+NO_AI_GOES_ON = "finding and checking leads, and outreach already written and approved, go on"
+# Steps that are AI from start to finish: skipped while there is no credit, with what waits.
+AI_ONLY_STEPS = {"chat": "acting on the team chat", "follow_ups": "writing follow-ups",
+                 "analyze": "judging the email tests", "challengers": "writing new email versions to test",
+                 "plan": "planning new campaigns"}
+HELD_REPLIES = "replies_held.json"   # email replies read while out of credit: their leads get no more steps
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
 class Autopilot:
     def __init__(self, pipe, settings: AutopilotSettings | None = None, missing_keys: list[str] | None = None,
                  clock=time.monotonic, credit_usd_left: float | None = None, calendar=None,
@@ -288,6 +309,9 @@ class Autopilot:
         self.state_path = self.store.dir / "autopilot" / "status.json"
         self.state = self._load_state()
         self.plan_go = False              # a person told the Strategist to plan now (manual or switched off)
+        self.no_ai = ""                   # set once the Anthropic account is out of credit: AI steps wait
+        self.ai_waiting: dict[str, list[str]] = {}   # campaign ("" for the client) -> the AI work that waits
+        self.shared_waiting: list[str] = []          # reasons every agent waits for (gtm/agentspec.py)
 
     # ------------------------------------------------------------------ agent modes
     def mode(self, agent: str) -> str:
@@ -442,6 +466,45 @@ class Autopilot:
             if hasattr(enricher, "stop_at"):
                 enricher.stop_at = time.monotonic() + max(left, 0)
 
+    # ------------------------------------------------------------------ out of AI credit
+    def _out_of_credit(self, where: str = "") -> None:
+        """The Anthropic account ran out of credit: from now on this run does only what needs no AI."""
+        if self.no_ai:
+            return
+        from gtm.llm import OUT_OF_CREDIT
+        self.no_ai = OUT_OF_CREDIT
+        if hasattr(self.pipe.llm, "out_of_credit"):
+            self.pipe.llm.out_of_credit = True        # later calls fail at once, without a request
+        log.warning("Anthropic account out of credit (seen in %s): AI steps wait, the rest goes on", where)
+        self._emit("autopilot.out_of_credit", where=where)
+
+    def _ai_wait(self, campaign: str, what: str) -> None:
+        """Note one piece of AI work that waits for credit ('' campaign: the client's, not one campaign's)."""
+        items = self.ai_waiting.setdefault(campaign, [])
+        if what not in items:
+            items.append(what)
+
+    def _wait_all(self, reason: str) -> None:
+        """A reason every agent of the client waits for: in the run report and in each agent's state."""
+        self.report.waiting.append(reason)
+        if reason not in self.shared_waiting:
+            self.shared_waiting.append(reason)
+
+    def _report_ai(self) -> None:
+        """Say plainly which AI steps wait for credit, for the client and for each campaign."""
+        if not self.no_ai:
+            return
+        general = self.ai_waiting.get("", [])
+        self._wait_all(f"{AI_CREDIT}: it is out of credit, so the AI steps wait"
+                       + (f" ({_and(general)})" if general else "")
+                       + f" until it is topped up in the Claude Console (Plans & Billing); {NO_AI_GOES_ON}")
+        for name, items in self.ai_waiting.items():
+            if name and items:
+                self.report.waiting.append(f"{name}: {AI_CREDIT} for {_and(items)}")
+        from gtm.chat import post
+        post(self.store, "autopilot", f"The Anthropic account is out of credit, so the AI steps wait until it is "
+             f"topped up in the Claude Console (Plans & Billing). Meanwhile {NO_AI_GOES_ON}.", to="you", dedupe=True)
+
     # ------------------------------------------------------------------ main loop
     def run(self) -> RunReport:
         # Switched off, the agents still read the chat, answer replies and protect the inboxes; they
@@ -457,32 +520,41 @@ class Autopilot:
             from gtm import agentspec
             agentspec.platforms(self)          # a paused agent's email campaign stops before anything sends
             if not (self.store.is_approved("brain") and self.store.is_approved("general_icp")):
-                self.report.waiting.append("a person to approve the business profile and the ideal customer")
+                self._wait_all("a person to approve the business profile and the ideal customer")
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
             for step in (self.chat, self.agent_setup, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
                          self.challengers, self.weekly_report, self.signals, self.plan, self.advance_all, self.plan):
+                if self.no_ai and step.__name__ in AI_ONLY_STEPS:
+                    self._ai_wait("", AI_ONLY_STEPS[step.__name__])
+                    continue
                 try:
                     step()
                 except OutOfBudget:
                     raise
                 except Exception as exc:  # noqa: BLE001 - one failing step must not stop the others
-                    if "credit balance is too low" in str(exc):
-                        raise OutOfBudget("the Anthropic account is out of credit: top it up in the Claude "
-                                          "Console (Plans & Billing); every agent is paused until then") from exc
+                    from gtm.llm import is_out_of_credit
+                    if is_out_of_credit(exc):            # the AI steps wait; everything else goes on
+                        self._out_of_credit(step.__name__)
+                        if step.__name__ in AI_ONLY_STEPS:
+                            self._ai_wait("", AI_ONLY_STEPS[step.__name__])
+                        continue
                     log.exception("Autopilot step %s failed", step.__name__)
                     self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
         except OutOfBudget as exc:
-            self.report.waiting.append(f"the next run ({exc})")
+            self._wait_all(f"the next run ({exc})")
             if "limit" in str(exc) or "out of credit" in str(exc) or "credits are used up" in str(exc):
                 from gtm.chat import post
                 post(self.store, "autopilot", f"Paused: {exc}.", to="you", dedupe=True)
         finally:
+            self._report_ai()
             if not self.cfg.enabled and not self.report.actions:
-                self.report.waiting.append("autopilot is off: the agents act on your commands in the chat")
+                self._wait_all("autopilot is off: the agents act on your commands in the chat")
             self._save()
+            from gtm.agentspec import write_waiting
+            write_waiting(self)                            # what each agent waits for, in plain words
         return self.report
 
     def campaigns(self) -> list[str]:
@@ -563,6 +635,10 @@ class Autopilot:
             told = self.pipe._instructions(name)        # an agent's customer instructions, for its replies
             new = [r for r in sender.list_replies(rec["campaign_id"])
                    if r["id"] and r["id"] not in seen and r["from"] not in own]
+            self._prune_held(name, seen)
+            if self.no_ai:                             # read, kept for the Reply Handler, and their leads stopped
+                self._hold_replies(name, new)
+                continue
             for i in range(0, len(new), 15):
                 self._check_budget(limits=False)
                 batch = new[i:i + 15]
@@ -580,7 +656,16 @@ class Autopilot:
                     if told:
                         item["customer_instructions"] = told
                     items.append(item)
-                decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain, items).decisions
+                try:
+                    decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain, items,
+                                               company=self.pipe.company_knowledge()).decisions
+                except Exception as exc:
+                    from gtm.llm import is_out_of_credit
+                    if not is_out_of_credit(exc):
+                        raise
+                    self._out_of_credit("replies")
+                    self._hold_replies(name, new[i:])
+                    break
                 by_id = {d.reply_id: d for d in decisions}
                 with path.open("a") as f:
                     for r in batch:
@@ -597,6 +682,39 @@ class Autopilot:
                                 self.report.waiting.append(
                                     f"the client to answer in knowledge/unanswered.md: {d.unanswered_question.strip()}")
                         f.write(json.dumps(row) + "\n")
+
+    def _hold_replies(self, name: str, replies: list[dict]) -> None:
+        """Out of AI credit: keep new email replies for the Reply Handler (they are read again once there is
+        credit) and note their senders, so no outreach step goes to someone who answered."""
+        if not replies:
+            return
+        path = self.store.dir / "campaigns" / name / HELD_REPLIES
+        try:
+            held = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            held = {}
+        held = held if isinstance(held, dict) else {}
+        for r in replies:
+            held.setdefault(r["id"], {"from": r["from"], "lead_email": (r.get("lead_email") or r["from"]).lower(),
+                                      "at": now()})
+        path.write_text(json.dumps(held, indent=2))
+        n = len(held)
+        self._ai_wait(name, f"reading and answering {n} new repl{'y' if n == 1 else 'ies'}")
+
+    def _prune_held(self, name: str, seen: set) -> None:
+        """Held replies the Reply Handler has since logged are no longer held."""
+        path = self.store.dir / "campaigns" / name / HELD_REPLIES
+        if not path.exists():
+            return
+        try:
+            held = json.loads(path.read_text())
+        except ValueError:
+            held = {}
+        left = {k: v for k, v in held.items() if k not in seen} if isinstance(held, dict) else {}
+        if not left:
+            path.unlink()
+        elif left != held:
+            path.write_text(json.dumps(left, indent=2))
 
     # ------------------------------------------------------------------ 1a. LinkedIn
     def linkedin(self) -> None:
@@ -760,7 +878,7 @@ class Autopilot:
         """Pipeline stage, follow-ups the lead asked for, and a referral turned into a lead."""
         known = leads_by_email.get(lead.lower())
         if known:
-            self.deals.deal(lead, campaign=name, name=f"{known.first_name} {known.last_name}".strip(),
+            self.deals.deal(lead, campaign=name, name=f"{known.first_name} {known.surname}".strip(),
                             company=known.company_name)
         self.deals.on_reply(lead, d.category, d.summary, campaign=name, needs_human=d.needs_human)
         if not self.cfg.follow_ups:
@@ -1234,9 +1352,24 @@ class Autopilot:
 
     # ------------------------------------------------------------------ 5. advance
     def advance_all(self) -> None:
+        from gtm.llm import is_out_of_credit
         for name in self.active():
             try:
-                self.advance(name)
+                if self.no_ai:
+                    self.advance_without_ai(name)
+                    continue
+                before = self._campaign(name)
+                try:
+                    self.advance(name)
+                except Exception as exc:
+                    if not is_out_of_credit(exc):
+                        raise
+                    self._out_of_credit("advance")
+                    cs = self._campaign(name)          # a person's request the failed step took stays open
+                    cs.pending_target = cs.pending_target or before.pending_target
+                    cs.pending_copy = cs.pending_copy or before.pending_copy
+                    self._put(name, cs)
+                    self.advance_without_ai(name)
             except OutOfBudget:
                 raise
             except (GateError, LaunchError, FileNotFoundError, ValueError) as exc:
@@ -1285,6 +1418,107 @@ class Autopilot:
 
     def _wait(self, cs: CampaignState, reason: str) -> None:
         cs.waiting_for = reason
+
+    def advance_without_ai(self, name: str) -> None:
+        """The Anthropic account is out of credit: move a campaign on with the steps that need no AI. People
+        already found get their emails looked up and checked (no new search, within the credit budget);
+        people scored before, or kept by the client, are ready without the Qualifier; and outreach goes on
+        only where its copy is already written and approved (and, for emails, each lead's first line already
+        researched). Writing and reviewing the target and the copy, scoring and research wait, and are
+        named in the report."""
+        from gtm import agentspec, sequence
+        from gtm.linkedin import edited_by_person, load_copy
+        s, cfg = self.store, self.cfg
+        cdir = s.dir / "campaigns" / name
+        cs = self._campaign(name)
+        cs.waiting_for = ""
+        since = self._run_cost()
+        try:
+            self._check_budget()
+            spec = agentspec.load(cdir)
+            # --- the target
+            if not s.versions("campaign_icp", name):
+                self._ai_wait(name, "writing its target")
+            elif not s.is_approved("campaign_icp", name):
+                if cfg.auto_approve:
+                    self._ai_wait(name, "reviewing its target")
+                else:
+                    self._wait(cs, "a person to approve the campaign target")
+            elif cs.pending_target or (spec is not None and agentspec.state(cdir).get("icp_hash")
+                                       not in (None, agentspec.icp_hash(spec))):
+                self._ai_wait(name, "rewriting its target (the current one is used until then)")
+            # --- people already found: emails looked up and checked
+            leads = LeadStore(cdir)
+            p = self.pipe.providers
+            found = [x for x in leads.load() if x.status == "found" and not x.email]
+            if found and p is not None and p.enrichers and self._may("list_builder", cs):
+                self._set_deadline()
+                r = self.pipe.enrich_found(name)
+                if r.enriched or r.no_email or r.verified:
+                    self.report.actions.append(f"{name}: emails looked up for people already found "
+                                               f"({r.enriched} found, {r.verified} checked)")
+                    if r.enriched:
+                        agentspec.activity(cdir, "leads_enriched", f"{r.enriched} email"
+                                           f"{'s' if r.enriched != 1 else ''} found for people already in the list",
+                                           f"{r.verified} checked")
+                if getattr(p, "companies", None) is not None:
+                    unscored = sum(1 for x in leads.load() if x.status == "found" and x.fit_score is None)
+                    if unscored:
+                        self._ai_wait(name, f"scoring {unscored} people before their emails are looked up")
+            elif found and (p is None or not p.enrichers):
+                self._wait(cs, "an Apollo or Treg key to look up the emails of the people found")
+            if s.is_approved("campaign_icp", name) and agentspec.sourcing_on(cdir) and not cs.stop_reason \
+                    and not cs.retired:
+                self._ai_wait(name, "finding and scoring new people")
+            # --- people scored before (or kept by the client) need no Qualifier
+            r = self.pipe.qualify(name, ai=False)
+            if r.qualified:
+                self.report.actions.append(f"{name}: {r.qualified} people scored before are ready")
+            counts = leads.counts()
+            if counts.get("verified"):
+                self._ai_wait(name, f"scoring {counts['verified']} lead{'s' if counts['verified'] != 1 else ''}")
+            # --- the copy: only what is written and approved goes out
+            ready = False
+            if sequence.needs_email_copy(cdir):
+                if not s.versions("sequence", name):
+                    self._ai_wait(name, "writing the emails")
+                elif not s.is_approved("sequence", name):
+                    if cfg.auto_approve:
+                        self._ai_wait(name, "reviewing the emails")
+                    else:
+                        self._wait(cs, "a person to approve the emails")
+                else:
+                    if cs.pending_copy:
+                        self._ai_wait(name, "rewriting the emails as asked (the approved ones are used until then)")
+                    n = counts.get("qualified", 0)
+                    if n and not cs.stop_reason:
+                        self._ai_wait(name, f"researching and personalising {n} lead{'s' if n != 1 else ''}")
+                    ready = bool(counts.get("researched"))
+            else:
+                copy = load_copy(cdir)
+                if not copy:
+                    self._ai_wait(name, "writing the LinkedIn messages")
+                elif not copy.get("approved"):
+                    if not cfg.auto_approve or edited_by_person(copy):
+                        self._wait(cs, "a person to approve the LinkedIn messages")
+                    else:
+                        self._ai_wait(name, "approving the LinkedIn messages")
+                else:
+                    if cs.pending_copy:
+                        self._ai_wait(name, "rewriting the LinkedIn messages as asked (the approved ones are used "
+                                            "until then)")
+                    ready = bool(counts.get("qualified") or counts.get("researched"))
+            if ready:
+                self._launch(name, cs)
+        except (GateError, LaunchError, FileNotFoundError, ValueError) as exc:
+            cs.waiting_for = str(exc)[:300]
+        finally:
+            led = self._ledger()["campaigns"]
+            led[name] = round(led.get(name, 0.0) + self._run_cost() - since, 4)
+            cs.go = []
+        self._put(name, cs)
+        if cs.waiting_for:
+            self.report.waiting.append(f"{name}: {cs.waiting_for}")
 
     # ------------------------------------------------------------------ capacity (gtm/capacity.py)
     def _steps(self, name: str) -> int:
