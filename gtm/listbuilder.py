@@ -171,11 +171,16 @@ class ListBuilder:
         self.leads.save_state({**self.leads.state(), "next_page": page, "exhausted": report.exhausted})
 
     # ----- step 2: enrichment waterfall -------------------------------------------
-    def enrich(self, all_leads: list[Lead], budget: int, report: ListReport) -> None:
+    def enrich(self, all_leads: list[Lead], budget: int, report: ListReport, only_scored: bool = False) -> None:
+        """`only_scored`: look up only people already scored (or kept by the client); the others stay found,
+        for when the Qualifier can't score them first (the AI account is out of credit)."""
         state = self.leads.state()
         spent = state.get("credits_spent", 0)
         todo = [lead for lead in all_leads if lead.status == "found" and not lead.email]
         skipped: set[str] = set()
+        if only_scored:
+            skipped = {lead.key for lead in todo if lead.fit_score is None}
+            todo = [lead for lead in todo if lead.fit_score is not None]
         for enricher in self.enrichers:              # waterfall: each one only sees the misses so far
             todo = [lead for lead in todo if not lead.email]
             if not todo:
@@ -185,6 +190,8 @@ class ListBuilder:
             report.credits_spent += result.credits_spent
             skipped |= result.skipped
             for lead in todo:
+                if lead.key in result.people:         # the real name and profile, even without an email
+                    lead.fill_identity(result.people[lead.key])
                 if lead.key in result.emails:
                     lead.email, lead.email_source = result.emails[lead.key], enricher.name
                     lead.verification = result.verifications.get(lead.key, "")

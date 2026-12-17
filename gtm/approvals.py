@@ -238,7 +238,7 @@ def lead_approvals(campaign_dir: Path) -> dict[str, dict]:
 
 def _lead_row(lead, keys) -> dict:
     return {"id": f"lead:{lead.key}", "kind": "lead", "key": lead.key,
-            "name": f"{lead.first_name} {lead.last_name}".strip(), "title": lead.title,
+            "name": f"{lead.first_name} {lead.surname}".strip(), "title": lead.title,
             "company": lead.company_name, "domain": lead.company_domain, "email": lead.email,
             "linkedin_url": lead.linkedin_url, "location": lead.location, "fit_score": lead.fit_score,
             "fit_reasons": list(lead.fit_reasons)[:5], "person_keys": sorted(keys)}

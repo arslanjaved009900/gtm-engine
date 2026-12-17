@@ -176,7 +176,7 @@ def lead_payload(lead: Lead, sender_first_name: str, sender_company: str = "") -
     return {
         "email": lead.email,
         "first_name": lead.first_name,
-        "last_name": lead.last_name,
+        "last_name": lead.surname,                 # never a masked one ("We***s")
         "company_name": lead.company_name,
         "website": lead.company_domain,
         "custom_variables": {**lead.variables, "title": lead.title, "sender_first_name": sender_first_name,

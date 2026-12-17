@@ -836,7 +836,7 @@ class SequenceRunner:
             if driven:
                 if not sender.send_step(rec["campaign_id"], payload, step, message={"subject": subject, "body": body}):
                     return ("skipped: this address is blocked, finished or in another campaign", "")
-                result = f"personal email queued"
+                result = "personal email queued"
             else:
                 payload = self._with_personal_vars(ctx, email, payload)
                 if payload is None:

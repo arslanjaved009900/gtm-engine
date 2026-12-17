@@ -68,6 +68,37 @@ class Lead(BaseModel):
     def move(self, status: Status) -> None:
         self.status, self.updated_at = status, now()
 
+    @property
+    def surname(self) -> str:
+        """The last name to put in a message or a sending platform: '' when Apollo masked it ("We***s")."""
+        return real_name(self.last_name)
+
+    def fill_identity(self, person: dict) -> list[str]:
+        """Take a data provider's answer about who this lead is (first_name, last_name, linkedin_url, title):
+        it fills what the lead does not know yet and replaces a masked surname. Returns the fields changed."""
+        changed = []
+        for field in ("first_name", "last_name", "linkedin_url", "title"):
+            value = str((person or {}).get(field) or "").strip()
+            if not value or masked(value):
+                continue
+            have = getattr(self, field)
+            if not have or (field == "last_name" and masked(have)):
+                setattr(self, field, value)
+                changed.append(field)
+        if changed:
+            self.updated_at = now()
+        return changed
+
+
+def masked(name: str) -> bool:
+    """Apollo hides part of some last names on some plans ("We***s"): such a name is unknown, not real."""
+    return "*" in str(name or "")
+
+
+def real_name(name: str) -> str:
+    """The name as it may be used or sent: '' for a masked one."""
+    return "" if masked(name) else str(name or "").strip()
+
 
 def contact_key(lead: Lead) -> str:
     """The key a lead's outreach steps are filed under: its email, or for a lead found on LinkedIn with no

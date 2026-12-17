@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from gtm.agents.base import block, skill
+from gtm.agents.base import block, company_block, skill
 from gtm.checks import BANNED_PHRASES, URL_RE, _contains
 from gtm.config import Settings
 from gtm.leads import Lead
@@ -30,7 +30,7 @@ def research_account(llm: LLM, settings: Settings, lead: Lead, icp: CampaignICP,
 
 
 def personalize(llm: LLM, settings: Settings, leads: list[Lead], notes: str,
-                variables: list[PersonalizationVariable], icp: CampaignICP) -> Personalization:
+                variables: list[PersonalizationVariable], icp: CampaignICP, company=None) -> Personalization:
     from gtm.signals import signal_line
     rows = []
     for lead in leads:
@@ -43,6 +43,7 @@ def personalize(llm: LLM, settings: Settings, leads: list[Lead], notes: str,
     prompt = "\n\n".join([
         block("variables", [v.model_dump() for v in variables]),
         block("campaign", {"trigger": icp.trigger.name, "angle": icp.angle_hypothesis}),
+        *company_block(company),
         block("research_notes", notes or NOTHING_FOUND),
         block("leads", rows),
         *(["A lead's linkedin_signal is what the engine saw them do on LinkedIn, and it is true. The email "

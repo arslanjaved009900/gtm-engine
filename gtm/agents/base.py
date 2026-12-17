@@ -25,3 +25,16 @@ def block(tag: str, content: str | BaseModel | dict | list) -> str:
     else:
         text = content
     return f"<{tag}>\n{text.strip()}\n</{tag}>"
+
+
+COMPANY_NOTE = ("company_knowledge is the client's own description of its products (value proposition, the pains "
+                "they remove, key features) and of what customers got from them. Use it, next to the business "
+                "brain, to say what is offered in the client's words and to pick the pain that fits; cite a customer "
+                "result only as written there, and never add numbers or names it does not give.")
+
+
+def company_block(company) -> list[str]:
+    """The client's Company knowledge (gtm/knowledge.py company_knowledge) as prompt parts: [] when absent."""
+    if not company:
+        return []
+    return [block("company_knowledge", company), COMPANY_NOTE]
