@@ -208,3 +208,33 @@ def test_a_reply_flagged_for_a_person_is_not_booked(client, settings, campaign_i
     assert cal.booked == [] and sender.sent == []
     row = json.loads((client.dir / "campaigns" / SLUG / "replies.jsonl").read_text().splitlines()[0])
     assert "not booked" in row["booking"]
+
+
+def test_booking_settings_from_a_per_client_key(monkeypatch, tmp_path):
+    from gtm.autopilot import load_settings
+    from gtm.store import ClientStore
+    store = ClientStore(tmp_path, "acme-co")
+    assert load_settings(store).booking.enabled is False
+    monkeypatch.setenv("GTM_BOOKING", '{"enabled": true}')                 # a shared key turns nothing on
+    assert load_settings(store).booking.enabled is False
+    monkeypatch.setenv("GTM_BOOKING_ACME_CO", '{"enabled": true, "host_timezone": "Europe/London"}')
+    rules = load_settings(store).booking
+    assert rules.enabled and rules.host_timezone == "Europe/London"
+    store.dir.mkdir(parents=True)
+    (store.dir / "autopilot.json").write_text('{"booking": {"enabled": false}}')   # the page's file wins
+    assert load_settings(store).booking.enabled is False
+
+
+def test_connect_url_and_code_exchange():
+    from urllib.parse import parse_qs, urlparse
+
+    from gtm.booking import GOOGLE_SCOPES, connect_url, exchange_code
+    q = parse_qs(urlparse(connect_url("google", "cid", "http://127.0.0.1:8765", "st")).query)
+    assert q["access_type"] == ["offline"] and q["scope"] == [GOOGLE_SCOPES] and q["state"] == ["st"]
+    assert "login.microsoftonline.com/org1/" in connect_url("microsoft", "cid", "http://localhost:8765", "st", "org1")
+
+    def handler(request):
+        body = parse_qs(request.content.decode())
+        assert body["code"] == ["c0de"] and body["grant_type"] == ["authorization_code"]
+        return httpx.Response(200, json={"access_token": "a", "refresh_token": "r3fresh"})
+    assert exchange_code("google", "cid", "sec", "c0de", "http://127.0.0.1:8765", http=_mock(handler)) == "r3fresh"

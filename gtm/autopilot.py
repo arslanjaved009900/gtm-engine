@@ -141,11 +141,24 @@ class AutopilotSettings(BaseModel):
 
 def load_settings(store: ClientStore) -> AutopilotSettings:
     path = store.dir / "autopilot.json"
-    if not path.exists():
-        return AutopilotSettings()
     try:
-        return AutopilotSettings.model_validate(json.loads(path.read_text() or "{}"))
-    except (ValueError, ValidationError) as exc:
+        data = json.loads(path.read_text() or "{}") if path.exists() else {}
+    except ValueError as exc:
+        raise ValueError(f"autopilot.json is not valid: {exc}") from exc
+    # Booking can also be set as a key on the admin keys page (GTM_BOOKING_<CLIENT>, JSON), for clients
+    # whose page does not write a `booking` block. autopilot.json wins when it has one.
+    if "booking" not in data:
+        import os
+        raw = os.environ.get(f"GTM_BOOKING_{store.client.upper().replace('-', '_')}")   # per client only
+        if raw:
+            try:
+                data["booking"] = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"GTM_BOOKING_{store.client.upper().replace('-', '_')} is not valid JSON: "
+                                 f"{exc}") from exc
+    try:
+        return AutopilotSettings.model_validate(data)
+    except ValidationError as exc:
         raise ValueError(f"autopilot.json is not valid: {exc}") from exc
 
 
