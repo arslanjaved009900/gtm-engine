@@ -23,7 +23,7 @@ from gtm.operator import LaunchRecord, build_campaign
 from gtm.providers.base import SenderAccount
 from gtm.providers.native import Mailbox, NativeSender, ramp_limit
 from gtm.providers.unipile import PushBack
-from gtm.agents.copywriter import PersonalMessage
+from gtm.agents.copywriter import PersonalEmail, PersonalMessage
 from gtm.schemas import CampaignBrief, CampaignPlan, LinkedInCopy
 from gtm.store import ClientStore
 from gtm.setup import Setup, load as load_setup
@@ -84,10 +84,12 @@ class DrivenSender(FakeSender):
 
     def __init__(self):
         super().__init__()
-        self.steps = []
+        self.steps, self.messages = [], []
 
-    def send_step(self, campaign_id, lead, step):
+    def send_step(self, campaign_id, lead, step, message=None):
         self.steps.append((lead["email"], step))
+        if message:
+            self.messages.append((lead["email"], step, message))
         return True
 
     def update_campaign(self, campaign_id, fields):
@@ -324,6 +326,60 @@ def test_no_linkedin_account_waits_with_a_plain_ask(client, settings, monkeypatc
 
 
 # --------------------------------------------------------------------------- email nodes
+def test_a_personal_email_is_written_for_that_person(client, settings):
+    tree = {"version": 1, "start": "n1", "nodes": {
+        "n1": {"type": "email", "voice": "personalized", "brief": "One easy ask about close", "step": 1, "next": None},
+    }}
+    tree_campaign(client, tree, n=1, emails=True)
+    subject, body = "Close at Co1", "Pat, hiring a controller usually means close is slow. Worth a look?"
+    llm = FakeLLM({"PersonalEmail": [PersonalEmail(subject=subject, body=body)]})
+    sender = DrivenSender()
+    ap = make_ap(client, settings, None, [MON_10_NY], sender=sender, llm=llm)
+    ap.sequences()
+    assert llm.calls and llm.calls[0][0] == "PersonalEmail"
+    assert "One easy ask about close" in llm.calls[0][1]
+    assert sender.messages == [("pat1@co1.com", 1, {"subject": subject, "body": body})]
+    assert seqstate(client)["pat1@co1.com"]["personal_email"]["n1"]["body"] == body
+    ap.sequences()
+    assert len(llm.calls) == 1
+
+
+def test_a_personal_email_waits_when_claude_has_no_credit(client, settings):
+    tree = {"version": 1, "start": "n1", "nodes": {
+        "n1": {"type": "email", "voice": "personalized", "brief": "Icebreaker", "step": 1, "next": None},
+    }}
+    tree_campaign(client, tree, n=1, emails=True)
+
+    class Broke(FakeLLM):
+        def structured(self, **kwargs):
+            raise RuntimeError("Your credit balance is too low to access the Anthropic API")
+
+    sender = DrivenSender()
+    ap = make_ap(client, settings, None, [MON_10_NY], sender=sender, llm=Broke({}))
+    ap.sequences()
+    assert sender.steps == []
+    assert seqstate(client)["pat1@co1.com"]["node"] == "n1"
+    assert any("Claude credit" in w for w in ap.report.waiting)
+
+
+def test_native_send_step_can_send_one_persons_own_email(tmp_path):
+    clock = {"t": datetime(2026, 12, 15, 15, 0, tzinfo=UTC)}
+    smtp = FakeSmtp()
+    s = NativeSender(tmp_path / "native", BOXES, smtp=smtp, imap=FakeImap(), clock=lambda: clock["t"],
+                     rng=random.Random(1))
+    payload = build_campaign(name="c", seq=make_sequence(), brief=CampaignBrief(name="c", goal="g",
+                             offer_or_lead_magnet="o"), senders=[b.email for b in BOXES], daily_limit=3)
+    cid = s.create_campaign(payload)
+    s.update_campaign(cid, {"driven": True})
+    s.activate(cid)
+    lead = native_leads(1)[0]
+    assert s.send_step(cid, lead, 1, message={"subject": "Your close", "body": "Pat, this one is only for you."})
+    s.tick()
+    assert smtp.sent[0][1]["Subject"] == "Your close"
+    assert "only for you" in smtp.sent[0][1].get_payload()
+    assert "Acme Analytics" not in smtp.sent[0][1].get_payload()
+
+
 def test_email_first_tree_with_our_sender_sends_each_step_then_moves_to_linkedin(client, settings):
     tree_campaign(client, sq.template("email_then_linkedin", 2), n=1)
     sender, fake, clock = DrivenSender(), TreeUnipile(1), [MON_10_NY]
