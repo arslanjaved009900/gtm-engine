@@ -444,6 +444,14 @@ def ensure_icp(ap, name: str, cs, feedback: str = "") -> bool | None:
     had = bool(s.versions("campaign_icp", name))
     if had and st.get("icp_hash") == h and not cs.pending_target and not feedback:
         return None
+    source0 = spec.get("source") if isinstance(spec.get("source"), dict) else {}
+    if had and source0.get("kind") == "campaign" and "icp_hash" not in st and not cs.pending_target \
+            and not feedback:
+        # A running campaign the person turned into an agent: its ICP was copied from the campaign's own
+        # target, so adopt that target as it is (no rewrite, no restarted search). Later edits rebuild it.
+        save_state(cdir, {**st, "icp_hash": h, "icp_version": s.versions("campaign_icp", name)[-1],
+                          "icp_at": now(), "icp_adopted": True})
+        return None
     s.require_approved("brain", gate="G1")
     ap._check_budget()
     from gtm import activity

@@ -627,3 +627,20 @@ def test_csv_agent_reads_its_list_and_never_searches_without_a_target(tmp_path):
     (tmp_path / "agent.json").write_text(json.dumps({"sourcing": "on", "source": {"kind": "csv"},
                                                      "icp": {"job_titles": ["CFO"]}}))
     assert sourcing_on(tmp_path)
+
+
+def test_a_running_campaign_turned_into_an_agent_keeps_its_target_and_search(client, settings, campaign_icp):
+    folder = agent_campaign(client)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "agent.json").unlink(missing_ok=True)
+    client.save("campaign_icp", campaign_icp, campaign=SLUG)
+    client.approve("campaign_icp", by="dana", campaign=SLUG)
+    LeadStore(folder).save_state({"next_page": 7, "exhausted": False})
+    write_agent(folder, source={"kind": "campaign", "detail": {"campaign_icp_version": 1}})
+    llm = FakeLLM({"CampaignICP": [campaign_icp]})
+    ap = ap_for(client, settings, llm)
+    assert agentspec.ensure_icp(ap, SLUG, CampaignState()) is None and llm.calls == []
+    assert client.versions("campaign_icp", SLUG) == [1] and LeadStore(folder).state()["next_page"] == 7
+    assert agentspec.state(folder)["icp_adopted"] is True
+    write_agent(folder, source={"kind": "campaign"}, icp={**ICP, "locations": ["United Kingdom"]})
+    assert agentspec.ensure_icp(ap, SLUG, CampaignState()) is True       # a later edit does rebuild it
