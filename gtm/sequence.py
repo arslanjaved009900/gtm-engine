@@ -200,7 +200,7 @@ def copy_keys(seq: dict | None) -> list[str]:
     for n in _live_nodes(seq):
         if n.get("type") == "linkedin_invite" and n.get("note"):
             keys.add(str(n["note"]))
-        if n.get("type") == "linkedin_message" and n.get("copy"):
+        if n.get("type") == "linkedin_message" and n.get("voice") != "personalized" and n.get("copy"):
             keys.add(str(n["copy"]))
 
     def order(k: str):
@@ -803,10 +803,10 @@ class SequenceRunner:
         return ctx.copy
 
     def _held(self, ctx: Ctx) -> bool:
-        """Nothing goes out on LinkedIn while the messages wait for approval: an edited linkedin_copy.json
-        has approved false, and a tree that uses messages needs approved ones. A tree with no message
-        keys and no copy file (visits only, say) runs."""
-        if not (copy_keys(ctx.seq) or (ctx.dir / "linkedin_copy.json").exists()):
+        """Nothing goes out on LinkedIn while a shared message this tree uses is still waiting for approval.
+        A step set to a personal message does not use that file. A tree with no shared copy (visits only,
+        or personal messages) runs."""
+        if not copy_keys(ctx.seq):
             return False
         return self._copy(ctx) is None
 
@@ -900,7 +900,7 @@ class SequenceRunner:
         node, row = ctx.seq["nodes"][nid], ctx.state[email]
         lirow = self.li._state(ctx.name)[email]
         try:
-            result, action, used = self._li_action(acc, ctx, email, node, lirow)
+            result, action, used = self._li_action(acc, ctx, email, node, lirow, nid)
         except (PushBack, Disconnected, Throttled) as exc:
             self.li._account_error(acc, exc)
             return ""
@@ -917,7 +917,60 @@ class SequenceRunner:
         self.li.book.save()
         return used
 
-    def _li_action(self, acc: dict, ctx: Ctx, email: str, node: dict, lirow: dict) -> tuple:
+    def _personal_text(self, ctx: Ctx, email: str, nid: str, node: dict, lirow: dict) -> str:
+        """The message for this lead and this step. Written once, then kept, so a retry does not ask again.
+        A missing Claude credit leaves the lead on this step. It does not stop the rest of the run."""
+        from gtm.autopilot import OutOfBudget
+        row = ctx.state[email]
+        saved = row.get("personal") if isinstance(row.get("personal"), dict) else {}
+        cached = str(saved.get(nid) or "").strip()
+        if cached:
+            return cached
+        try:
+            self.ap._check_budget()
+            text = self._write_personal(ctx, email, node, lirow, saved)
+        except OutOfBudget as exc:
+            self._wait(f"{ctx.name}: Claude credit to write a personal LinkedIn message ({exc})")
+            return ""
+        except Exception as exc:  # noqa: BLE001 - one unwritten message must not stop the other leads
+            if "credit balance is too low" in str(exc):
+                self._wait(f"{ctx.name}: Claude credit to write a personal LinkedIn message")
+                return ""
+            log.exception("Personal LinkedIn message for %s in %s failed", email, ctx.name)
+            self.ap.report.errors.append(f"{ctx.name}: personal LinkedIn message for {email}: {type(exc).__name__}"[:300])
+            return ""
+        if not text:
+            self._wait(f"{ctx.name}: a personal LinkedIn message for {email} (the writer returned nothing)")
+            return ""
+        row["personal"] = {**saved, nid: text}
+        return text
+
+    def _write_personal(self, ctx: Ctx, email: str, node: dict, lirow: dict, saved: dict) -> str:
+        from gtm.agents.copywriter import write_personal_linkedin
+        from gtm.schemas import BusinessBrain, CampaignICP
+        from gtm.signals import signal_line
+        lead = ctx.leads[email]
+        try:
+            brain = self.store.load("brain", BusinessBrain)
+        except (FileNotFoundError, ValueError):
+            return ""
+        try:
+            icp = self.store.load("campaign_icp", CampaignICP, campaign=ctx.name).model_dump(include={
+                "segment_definition", "persona_role", "persona_titles", "angle_hypothesis", "pains_addressed",
+                "perfect_fit_description"})
+        except (FileNotFoundError, ValueError):
+            icp = {}
+        earlier = ""
+        if lirow.get("messaged_at"):
+            earlier = next((str(v) for v in saved.values() if str(v).strip()), "")
+        return write_personal_linkedin(
+            self.ap.pipe.llm, self.ap.pipe.settings, brain=brain, icp=icp, brief=self.store.read_brief(ctx.name),
+            lead={"first_name": lead.first_name, "last_name": lead.last_name, "title": lead.title,
+                  "company": lead.company_name, "location": lead.location, "fit_reasons": lead.fit_reasons[:6],
+                  "signal": lead.signal or {}, "signal_line": signal_line(lead)},
+            step_brief=str(node.get("brief") or "")[:400], follow_up=bool(lirow.get("messaged_at")), earlier=earlier)
+
+    def _li_action(self, acc: dict, ctx: Ctx, email: str, node: dict, lirow: dict, nid: str) -> tuple:
         """(result or None to stay, history action, daily budget used)."""
         from gtm.providers.unipile import NotFound, Unipile, public_identifier
         lead, kind, t = ctx.leads[email], node["type"], self.now()
@@ -948,10 +1001,15 @@ class SequenceRunner:
         if kind == "linkedin_message":
             if lirow.get("stage") not in CONNECTED:
                 return "skipped: not connected on LinkedIn", "", ""
-            key = str(node.get("copy") or "")
-            text = (self._copy(ctx) or {}).get(key, "")
-            if not str(text).strip():
-                return f"skipped: no text for {key or 'this message'}", "", ""
+            if str(node.get("voice") or "") == "personalized":
+                text = self._personal_text(ctx, email, nid, node, lirow)
+                if not str(text).strip():
+                    return None, "", ""              # stays on this step until a message is written
+            else:
+                key = str(node.get("copy") or "")
+                text = (self._copy(ctx) or {}).get(key, "")
+                if not str(text).strip():
+                    return f"skipped: no text for {key or 'this message'}", "", ""
             which = "message_2" if lirow.get("messaged_at") else "message_1"
             used = self.li._message(acc, ctx.name, lirow, lead, {which: text}, which)
             if used:

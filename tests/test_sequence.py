@@ -23,6 +23,7 @@ from gtm.operator import LaunchRecord, build_campaign
 from gtm.providers.base import SenderAccount
 from gtm.providers.native import Mailbox, NativeSender, ramp_limit
 from gtm.providers.unipile import PushBack
+from gtm.agents.copywriter import PersonalMessage
 from gtm.schemas import CampaignBrief, CampaignPlan, LinkedInCopy
 from gtm.store import ClientStore
 from gtm.setup import Setup, load as load_setup
@@ -216,6 +217,49 @@ def test_linkedin_only_tree_visits_invites_waits_for_acceptance_then_messages(cl
     assert st["pat1@co1.com"]["done"] and st["pat1@co1.com"]["stop_reason"] == ""
     c = sq.counts(client.dir)
     assert c["visits"] == 2 and c["invites"] == 2 and c["messages"] == 2 and c["finished"] == 2
+
+
+def test_a_personal_linkedin_message_is_written_for_that_person(client, settings):
+    tree = {"version": 1, "start": "n1", "nodes": {
+        "n1": {"type": "linkedin_visit", "next": "n2"},
+        "n2": {"type": "linkedin_message", "voice": "personalized", "brief": "One easy ask about outbound", "next": None},
+    }}
+    tree_campaign(client, tree, n=1, status="qualified", emails=False, copy=False)
+    fake, clock = TreeUnipile(1), [MON_10_NY]
+    fake.profiles["pat-1"]["specifics"]["network_distance"] = "FIRST_DEGREE"
+    raw = "Pat, **hiring SDRs** usually means the founder is still closing. https://evil.example Worth a look?"
+    text = "Pat, hiring SDRs usually means the founder is still closing. Worth a look?"
+    llm = FakeLLM({"PersonalMessage": [PersonalMessage(text=raw)]})
+    ap = make_ap(client, settings, fake, clock, llm=llm)
+    ap.sequences()
+    assert llm.calls and llm.calls[0][0] == "PersonalMessage"
+    assert "One easy ask about outbound" in llm.calls[0][1]
+    assert "Northwind" in llm.calls[0][1] or "northwind" in llm.calls[0][1].lower()
+    assert fake.started and fake.started[0][2] == text
+    assert seqstate(client)["pat1@co1.com"]["personal"]["n2"] == text
+    assert sq.copy_keys(tree) == []
+    ap.sequences()
+    assert len(llm.calls) == 1
+
+
+def test_a_personal_message_waits_when_claude_has_no_credit(client, settings):
+    tree = {"version": 1, "start": "n1", "nodes": {
+        "n1": {"type": "linkedin_message", "voice": "personalized", "brief": "Icebreaker", "next": None},
+    }}
+    tree_campaign(client, tree, n=1, status="qualified", emails=False, copy=False)
+    (client.dir / "campaigns" / SLUG / "linkedin_state.json").write_text(json.dumps({
+        "pat1@co1.com": {"stage": "accepted", "provider_id": "P1", "account_id": "acc-1"}}))
+    fake, clock = TreeUnipile(1), [MON_10_NY]
+
+    class Broke(FakeLLM):
+        def structured(self, **kwargs):
+            raise RuntimeError("Your credit balance is too low to access the Anthropic API")
+
+    ap = make_ap(client, settings, fake, clock, llm=Broke({}))
+    ap.sequences()
+    assert fake.started == []
+    assert seqstate(client)["pat1@co1.com"]["node"] == "n1"
+    assert any("Claude credit" in w for w in ap.report.waiting)
 
 
 def test_warm_up_tree_follows_and_likes_within_their_own_caps(client, settings):
