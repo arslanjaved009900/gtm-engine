@@ -11,6 +11,13 @@ without changing a word, and edited fewer than 20% of what they approved, the Re
 from drafts to sending on its own (when `reply_auto_promote` is on, the default), and the client is told.
 Sensitive replies (pricing, legal, hostile, an existing customer, unsure) always stay drafts: the Reply
 Handler marks them `needs_human`, which no mode overrides.
+
+Other kinds of approval live in `campaigns/<c>/approvals.jsonl`, one row per item, keyed by `id`
+("<kind>:<key>"). Kind "lead" (an agent with check_each_lead, see gtm/agentspec.py): every lead that fits is
+added as {"id", "kind": "lead", "key", "status": "pending", "name", "title", "company", "domain", "email",
+"linkedin_url", "location", "fit_score", "fit_reasons", "person_keys", "requested_at"}; the app sets "status" to
+"approved" or "rejected" (with "decided_by", "decided_at" and, for a rejection, "reason"). No one is contacted
+before their row is approved; a rejected lead is never contacted.
 """
 
 from __future__ import annotations
@@ -55,6 +62,10 @@ def channel_sender(channel: str) -> Callable | None:
         except Exception as exc:  # noqa: BLE001 - no such channel (yet): its rows wait
             log.debug("No sender for channel %s: %s", channel, exc)
     return CHANNEL_SENDERS.get(channel)
+
+
+APPROVALS = "approvals.jsonl"
+KINDS = ("lead",)
 
 
 # --------------------------------------------------------------------------- reading the files
@@ -211,3 +222,46 @@ def maybe_promote(ap, data: dict | None = None) -> bool:
     ap._emit("replies.promoted", approved_unchanged=rep["approved_unchanged"],
              approved_edited=rep["approved_edited"])
     return True
+
+
+# --------------------------------------------------------------------------- other kinds: leads
+def approval_rows(campaign_dir: Path) -> list[dict | str]:
+    path = Path(campaign_dir) / APPROVALS
+    return _rows(path) if path.exists() else []
+
+
+def lead_approvals(campaign_dir: Path) -> dict[str, dict]:
+    """Lead key -> its approval row (kind "lead")."""
+    return {str(r.get("key")): r for r in approval_rows(campaign_dir)
+            if isinstance(r, dict) and r.get("kind") == "lead" and r.get("key")}
+
+
+def _lead_row(lead, keys) -> dict:
+    return {"id": f"lead:{lead.key}", "kind": "lead", "key": lead.key,
+            "name": f"{lead.first_name} {lead.last_name}".strip(), "title": lead.title,
+            "company": lead.company_name, "domain": lead.company_domain, "email": lead.email,
+            "linkedin_url": lead.linkedin_url, "location": lead.location, "fit_score": lead.fit_score,
+            "fit_reasons": list(lead.fit_reasons)[:5], "person_keys": sorted(keys)}
+
+
+def request_lead_approvals(campaign_dir: Path, leads: list, keys: dict[str, list[str]] | None = None) -> int:
+    """Add a pending row for each lead not asked about yet. Returns how many were added."""
+    have = lead_approvals(campaign_dir)
+    new = [{**_lead_row(lead, (keys or {}).get(lead.key, [])), "status": "pending", "requested_at": now()}
+           for lead in leads if lead.key not in have]
+    if new:
+        path = Path(campaign_dir) / APPROVALS
+        with path.open("a") as f:
+            for row in new:
+                f.write(json.dumps(row) + "\n")
+    return len(new)
+
+
+def record_lead_decision(campaign_dir: Path, lead, keys, status: str, by: str, reason: str = "") -> None:
+    """Record a decision the person already made elsewhere (e.g. kept in the wizard's preview)."""
+    rows = approval_rows(campaign_dir)
+    rows = [r for r in rows if not (isinstance(r, dict) and r.get("kind") == "lead" and r.get("key") == lead.key)]
+    rows.append({**_lead_row(lead, keys), "status": status, "decided_by": by, "decided_at": now(),
+                 **({"reason": reason} if reason else {})})
+    Path(campaign_dir).mkdir(parents=True, exist_ok=True)
+    _write(Path(campaign_dir) / APPROVALS, rows)

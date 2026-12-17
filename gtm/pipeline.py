@@ -120,7 +120,7 @@ class Pipeline:
         activity.step("icp", "Writing the campaign target", campaign)
         self.store.require_approved("brain", gate="G1")
         self.store.require_approved("general_icp", gate="G1")
-        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
+        brief = with_feedback(self._brief(campaign), feedback)
         icp = build_campaign_icp(self.llm, self.settings, self.store.load("brain", BusinessBrain),
                                  self.store.load("general_icp", GeneralICP), brief)
         return self.store.save("campaign_icp", icp, campaign=campaign)
@@ -131,7 +131,7 @@ class Pipeline:
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         brain = self.store.load("brain", BusinessBrain)
         cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
-        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
+        brief = with_feedback(self._brief(campaign), feedback)
 
         seq: Sequence | None = None
         critique = None
@@ -232,7 +232,7 @@ class Pipeline:
         activity.step("copywriter", "Writing the LinkedIn messages", campaign)
         brain = self.store.load("brain", BusinessBrain)
         cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
-        brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
+        brief = with_feedback(self._brief(campaign), feedback)
         if seq is None and self.store.versions("sequence", campaign):   # LinkedIn-only trees have no emails
             seq = self.store.load("sequence", Sequence, campaign=campaign)
         keys = copy_keys(load_tree(self.store.dir / "campaigns" / campaign))
@@ -262,7 +262,16 @@ class Pipeline:
         return LeadStore(self.store.dir / "campaigns" / campaign)
 
     def _brief(self, campaign: str) -> CampaignBrief:
-        return CampaignBrief.model_validate(self.store.read_brief(campaign))
+        """The campaign's brief; for an agent, its customer's active instructions are added to the notes, so
+        every sub-agent that reads the brief (ICP, Copywriter) follows them."""
+        from gtm.agentspec import instructions_text
+        brief = CampaignBrief.model_validate(self.store.read_brief(campaign))
+        extra = instructions_text(self.store.dir / "campaigns" / campaign)
+        return brief.model_copy(update={"notes": f"{brief.notes}\n\n{extra}".strip()}) if extra else brief
+
+    def _instructions(self, campaign: str) -> str:
+        from gtm.agentspec import instructions_text
+        return instructions_text(self.store.dir / "campaigns" / campaign)
 
     def shared_inboxes(self, campaign: str) -> dict[str, int]:
         """For each inbox, how many live campaigns use it, this one included."""
@@ -279,6 +288,10 @@ class Pipeline:
         """Daily volume from each inbox's real Instantly limit, and the sending window from where the
         campaign's leads are (see gtm/sending.py)."""
         capacity = plan_capacity(senders, accounts, per_inbox, self.shared_inboxes(campaign))
+        from gtm.agentspec import limits
+        own = limits(self.store.dir / "campaigns" / campaign)["emails_per_day"]
+        if own is not None:                              # an agent's own limit, never above the inboxes'
+            capacity.cap_total(own)
         schedule = None
         if brief.timing_by_lead_location:
             schedule = plan_schedule([lead.location for lead in leads if lead.status in ("researched", "uploaded")],
@@ -292,10 +305,11 @@ class Pipeline:
         return [lead for d in sorted(root.iterdir()) if d.is_dir() and d.name != campaign
                 for lead in LeadStore(d).load()]
 
-    def build_list(self, campaign: str, limit: int, scout: bool = False) -> ListReport:
-        from gtm.sequence import needs_email_copy
+    def build_list(self, campaign: str, limit: int, scout: bool = False, search: bool = True) -> ListReport:
         """List Builder: search, suppress, dedupe, enrich (waterfall), verify. With `scout`, only search
         and score a sample (the segment check): no email is looked up, so it costs little."""
+        from gtm.agentspec import never_contact
+        from gtm.sequence import needs_email_copy
         activity.step("list_builder", "Checking the segment" if scout else "Building the lead list", campaign)
         self.store.require_approved("campaign_icp", campaign, gate="G1")
         p = self._need_providers()
@@ -321,8 +335,9 @@ class Pipeline:
             # The segment check always scores, facts or not: deciding is its whole point.
             prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
             if scout or getattr(p, "companies", None) is not None else None,
-            unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign))
-        return builder.run(icp.search_filters, brief, limit, enrich=not scout)
+            unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign),
+            blocked=set(never_contact(self.store.dir / "campaigns" / campaign)))
+        return builder.run(icp.search_filters, brief, limit, enrich=not scout, search=search)
 
     def _gate(self, leads: list[Lead], icp: CampaignICP, report: "QualifyReport | None") -> list[Lead]:
         """Leave out, before any paid step, the leads the data already rules out (size, trigger)."""
@@ -364,7 +379,7 @@ class Pipeline:
         for i in range(0, len(todo), size):
             activity.progress(i)
             batch = todo[i:i + size]
-            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch)}
+            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch, instructions=self._instructions(campaign))}
             for lead in batch:
                 a = by_key.get(lead.key)
                 if a is not None and self._judge(lead, a, icp, brief, report):
@@ -401,7 +416,7 @@ class Pipeline:
         for i in range(0, len(todo), size):
             activity.progress(i)
             batch = todo[i:i + size]
-            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch)}
+            by_key = {a.lead_key: a for a in assess(self.llm, self.settings, icp, batch, instructions=self._instructions(campaign))}
             for lead in batch:
                 a = by_key.get(lead.key)
                 if a is None:
@@ -499,6 +514,9 @@ class Pipeline:
             raise LaunchError("Guardian blocked launch: " + "; ".join(decision.reasons))
 
         ready, problems = ready_leads(leads, seq)
+        from gtm.agentspec import ContactGate
+        gate = ContactGate(ls.dir)                 # an agent: never anyone rejected; checked leads only
+        ready = [lead for lead in ready if gate.allows(lead)]
         if only is not None:
             ready = [lead for lead in ready if lead.email.lower() in only]
         record = LaunchRecord(ls.dir)

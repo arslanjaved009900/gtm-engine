@@ -330,6 +330,9 @@ class Autopilot:
         self.state["last_report"] = {"actions": self.report.actions, "waiting": list(dict.fromkeys(self.report.waiting)),
                                      "errors": self.report.errors}
         self.state_path.write_text(json.dumps(self.state, indent=2))
+        from gtm.agentspec import review, write_stats
+        review(self)                                       # activity feed lines and the agents' suggestions
+        write_stats(self.store.dir, self.campaigns())      # the Agents list's numbers, every run
         lines = [f"## {now()}", *(f"- {a}" for a in self.report.actions),
                  *(f"- waiting: {w}" for w in dict.fromkeys(self.report.waiting)),
                  *(f"- problem: {e}" for e in self.report.errors), ""]
@@ -451,12 +454,14 @@ class Autopilot:
                 self.report.waiting.append("autopilot is off: the agents act on your commands in the chat")
                 return self.report
         try:
+            from gtm import agentspec
+            agentspec.platforms(self)          # a paused agent's email campaign stops before anything sends
             if not (self.store.is_approved("brain") and self.store.is_approved("general_icp")):
                 self.report.waiting.append("a person to approve the business profile and the ideal customer")
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.chat, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
+            for step in (self.chat, self.agent_setup, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
                          self.challengers, self.weekly_report, self.plan, self.advance_all, self.plan):
                 try:
@@ -508,6 +513,11 @@ class Autopilot:
         ChatDesk(self).run()
 
     # ------------------------------------------------------------------ steps that live in their own modules
+    def agent_setup(self) -> None:
+        """Agents made in the app's Create Agent wizard (agent.json, see gtm/agentspec.py)."""
+        from gtm import agentspec
+        agentspec.sync(self)
+
     def send_approved(self) -> None:
         """Drafts a person approved in the app go out; the autonomy ladder (gtm/approvals.py)."""
         from gtm.approvals import send_approved
@@ -544,6 +554,7 @@ class Autopilot:
             seen = {json.loads(line)["reply_id"] for line in jsonl_lines(path.read_text())} \
                 if path.exists() else set()
             own = {e.lower() for e in self.pipe._brief(name).sender_emails}
+            told = self.pipe._instructions(name)        # an agent's customer instructions, for its replies
             new = [r for r in sender.list_replies(rec["campaign_id"])
                    if r["id"] and r["id"] not in seen and r["from"] not in own]
             for i in range(0, len(new), 15):
@@ -560,6 +571,8 @@ class Autopilot:
                             "text": r["text"], "calendar": context}
                     if kb:
                         item["knowledge"] = kb.search(f"{r['subject']}\n{r['text']}")
+                    if told:
+                        item["customer_instructions"] = told
                     items.append(item)
                 decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain, items).decisions
                 by_id = {d.reply_id: d for d in decisions}
@@ -714,7 +727,8 @@ class Autopilot:
                     log.warning("Could not blocklist %s: %s", lead, exc)
             row["status"] = "suppressed"
         if d.category in ANSWERED and d.answer.strip():
-            if self.cfg.reply_mode == "send" and not d.needs_human and r.get("eaccount"):
+            from gtm.agentspec import may_answer
+            if may_answer(self, name) and not d.needs_human and r.get("eaccount"):
                 sender.send_reply(reply_to_id=r["id"], eaccount=r["eaccount"], subject=r["subject"], text=d.answer)
                 row["status"] = "answered"
                 self.report.actions.append(f"{name}: answered a {d.category.replace('_', ' ')} reply")
@@ -809,7 +823,10 @@ class Autopilot:
             self._check_budget(limits=False)
             context, slots = self._calendar_for(cal, item["email"], None)
             draft = write_follow_up(self.pipe.llm, self.pipe.settings, brain,
-                                    {k: item[k] for k in ("kind", "reason", "created_at", "due")}, context)
+                                    {**{k: item[k] for k in ("kind", "reason", "created_at", "due")},
+                                     **({"customer_instructions": told}
+                                        if (told := self.pipe._instructions(item.get("campaign") or "")) else {})},
+                                    context)
             if not draft.answer.strip():
                 fu.close(item, "skipped", "the writer judged a follow-up unwelcome")
                 continue
@@ -818,7 +835,8 @@ class Autopilot:
                    "category": f"follow_up_{item['kind']}", "summary": item["reason"], "answer": draft.answer,
                    "needs_human": needs_human, "status": "draft", "subject": item["subject"],
                    "reply_to_id": item["reply_id"], "eaccount": item["eaccount"]}
-            if (self.cfg.reply_mode == "send" and not needs_human and sender is not None
+            from gtm.agentspec import may_answer
+            if (may_answer(self, item["campaign"]) and not needs_human and sender is not None
                     and item["reply_id"] and item["eaccount"]):
                 sender.send_reply(reply_to_id=item["reply_id"], eaccount=item["eaccount"],
                                   subject=item["subject"], text=draft.answer)
@@ -972,7 +990,8 @@ class Autopilot:
                 "positive_reply_rate": round(positive / contacted, 4) if contacted else 0,
                 "reply_categories": replies,
                 **outcomes(meetings.get(name), self._ledger()["campaigns"].get(name, 0.0), replies),
-                "positive_replies": positive})
+                "positive_replies": positive,
+                **({"customer_instructions": told} if (told := self.pipe._instructions(name)) else {})})
         if not rows:
             return
         self._check_budget()
@@ -1339,7 +1358,7 @@ class Autopilot:
         brief = self.store.read_brief(name)
         source = getattr(getattr(self.pipe.providers, "source", None), "name", "")
         w = widen_search(self.pipe.llm, self.pipe.settings, self.store.load("brain", BusinessBrain), icp,
-                         CampaignBrief.model_validate(brief), funnel=funnel(self.store.dir / "campaigns" / name),
+                         self.pipe._brief(name), funnel=funnel(self.store.dir / "campaigns" / name),
                          widen_options=brief.get("widen_options") or [], round_no=cs.widened + 1,
                          lead_source=source)
         cs.widened += 1
@@ -1399,15 +1418,19 @@ class Autopilot:
 
     def _next_step(self, name: str, cs: CampaignState):
         s, cfg = self.store, self.cfg
-        # --- campaign target (G1)
-        if not s.versions("campaign_icp", name):
+        from gtm import agentspec
+        # --- campaign target (G1); an agent's comes from what the person chose in the wizard
+        if agentspec.is_agent(s.dir / "campaigns" / name):
+            if agentspec.ensure_icp(self, name, cs):
+                return True
+        elif not s.versions("campaign_icp", name):
             if not self._may("icp", cs):
                 return self._hold("icp", cs)
             v = self.pipe.campaign_icp(name)
             cs.stage = "target_written"
             self.report.actions.append(f"{name}: campaign target v{v} written")
             return True
-        if cs.pending_target:                      # a person asked for a change in the team chat
+        elif cs.pending_target:                    # a person asked for a change in the team chat
             words, cs.pending_target = cs.pending_target, ""
             v = self.pipe.campaign_icp(name, feedback=f"From the team: {words}")
             cs.redos.pop("campaign_icp", None)
@@ -1415,7 +1438,13 @@ class Autopilot:
             return True
         if not s.is_approved("campaign_icp", name):
             return self._gate(name, cs, "campaign_icp")
+        cdir = s.dir / "campaigns" / name
+        sourcing = agentspec.sourcing_on(cdir)     # an agent's "sourcing" switch; always on for other campaigns
+        src_more = agentspec.source_more(cdir)     # the person asked the agent for more leads
         # --- segment check: a small scored sample before any email is written or looked up
+        if not cs.scouted and not sourcing and not LeadStore(cdir).load():
+            self._wait(cs, agentspec.SOURCING_OFF)
+            return None
         if not cs.scouted:
             if not self._may("list_builder", cs):
                 return self._hold("list_builder", cs)
@@ -1428,8 +1457,9 @@ class Autopilot:
         # Searching stops when the source runs out, but people already found may still need emails.
         more = not state.get("exhausted") or counts.get("found", 0) > 0
         rw = self._runway(name, counts)            # None: inboxes unknown; grow in batches as before
-        short = rw is None or rw.need > 0
-        can_grow = pool < cfg.leads_per_campaign and more and not cs.stop_reason and short
+        short = rw is None or rw.need > 0 or src_more
+        can_grow = (pool < cfg.leads_per_campaign or src_more) and more and not cs.stop_reason and short \
+            and sourcing
         if counts.get("verified") and not cs.stop_reason:
             if not self._may("qualifier", cs):
                 return self._hold("qualifier", cs)
@@ -1488,7 +1518,8 @@ class Autopilot:
             self._stop(name, cs, f"low yield: {f['fit']} of {f['scored']} scored people fit "
                                  f"({f['fit'] / f['scored']:.0%}); the strategist will re-plan the slice")
             return True if counts.get("uploaded") else None
-        if can_grow:
+        finish_found = not sourcing and counts.get("found", 0) > 0 and not cs.stop_reason
+        if can_grow or finish_found:               # sourcing off: only the people already found get emails
             if self.pipe.providers is None or self.pipe.providers.source is None:
                 self._wait(cs, "an Apollo or Treg API key on the GTM Engine page to build the lead list")
                 return None
@@ -1501,14 +1532,22 @@ class Autopilot:
                 return self._hold("list_builder", cs)
             self._set_deadline()
             self._sync_brief_limits(name)
-            r = self.pipe.build_list(name, min(cfg.list_batch, cfg.leads_per_campaign - pool))
+            r = self.pipe.build_list(name, max(1, min(cfg.list_batch, cfg.leads_per_campaign - pool))
+                                     if not src_more else cfg.list_batch, **({} if sourcing else {"search": False}))
+            agentspec.sourced(cdir)
+            if r.added:
+                agentspec.activity(cdir, "leads_found", f"{r.added} new lead{'s' if r.added != 1 else ''} found",
+                                   f"{r.verified} with a checked email", count=r.added)
             cs.stage = "building_list"
             self.report.actions.append(f"{name}: list +{r.added} found, {r.verified} verified")
+            if r.verified == 0 and not sourcing:
+                self._wait(cs, agentspec.SOURCING_OFF)
+                return None
             if r.verified == 0 and (r.exhausted or r.added == 0 or r.credits_spent == 0 or r.credits_left <= 0):
                 self._wait(cs, "more enrichment credits or wider targeting: the list stopped growing")
                 return None
             return True
-        ran_out = not cs.stop_reason and short and (not more or pool >= cfg.leads_per_campaign)
+        ran_out = not cs.stop_reason and short and (not more or pool >= cfg.leads_per_campaign) and sourcing
         if counts.get("uploaded"):
             if LaunchRecord(s.dir / "campaigns" / name).load().get("status") == "active":
                 cs.stage = "live"
@@ -1523,6 +1562,9 @@ class Autopilot:
             return self._launch(name, cs)
         if ran_out and cs.scouted and cs.widened < cfg.max_widen_rounds and not state.get("scout_only"):
             return self._widen(name, cs)
+        if not sourcing:                           # an agent whose sourcing the person turned off
+            self._wait(cs, agentspec.SOURCING_OFF)
+            return None
         self._wait(cs, "no leads left to add: the search is exhausted; the strategist will plan a new slice")
         cs.retired = (state.get("exhausted", False) or bool(cs.stop_reason)) and not counts.get("uploaded")
         if cs.retired:
@@ -1541,6 +1583,9 @@ class Autopilot:
             return None
         self._set_deadline()
         r = self.pipe.build_list(name, SCOUT_SAMPLE, scout=True)
+        if r.added:
+            from gtm.agentspec import activity as feed
+            feed(leads.dir, "leads_found", f"{r.added} people found for the segment check", count=r.added)
         found = leads.load()
         checked = [x for x in found if x.fit_score is not None
                    or (x.status == "rejected" and x.reject_reason.startswith(("disqualified", "fit score")))]
@@ -1570,6 +1615,11 @@ class Autopilot:
     def _launch(self, name: str, cs: CampaignState):
         cfg = self.cfg
         told = "operator" in cs.go
+        from gtm import agentspec
+        cdir = self.store.dir / "campaigns" / name
+        if agentspec.paused(cdir):                 # an agent the person paused: everything is ready, nothing goes
+            self._wait(cs, agentspec.PAUSED_WAIT)
+            return None
         if not self._may("operator", cs):
             return self._hold("operator", cs)
         from gtm import sequence
@@ -1600,6 +1650,13 @@ class Autopilot:
             return None
         if tree is not None:
             return sequence.launch(self, name, cs)
+        gate = agentspec.ContactGate(cdir)
+        if gate.check:                             # check_each_lead: only leads a person approved go out
+            leads = LeadStore(cdir).load()
+            if not any(x.status == "researched" and gate.allows(x) for x in leads) \
+                    and not any(x.status == "uploaded" for x in leads):
+                self._wait(cs, "a person to check the new leads before anyone is contacted")
+                return None
         if not rec.get("campaign_id"):             # first launch, our own sender: placement test (warns only)
             from gtm.placement import before_launch
             try:
@@ -1658,7 +1715,10 @@ class Autopilot:
             self._wait(cs, f"a person to review the {label} (autopilot rejected it: {feedback[:200]})")
             return None
         cs.redos[doc] = redos + 1
-        if doc == "campaign_icp":
+        from gtm import agentspec
+        if doc == "campaign_icp" and agentspec.is_agent(self.store.dir / "campaigns" / name):
+            agentspec.ensure_icp(self, name, cs, feedback=feedback)   # back to the person's filters, fixed
+        elif doc == "campaign_icp":
             v = self.pipe.campaign_icp(name, feedback=feedback)
             self.report.actions.append(f"{name}: campaign target rewritten as v{v} after review")
         else:
