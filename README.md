@@ -181,6 +181,8 @@ When a lead is interested, the Reply Handler offers three free times from the cl
    GTM_BOOKING_NORTHWIND = {"enabled": true, "calendar": "google", "host_timezone": "America/New_York", "working_hours": "09:00-17:00", "meeting_minutes": 30}
    ```
 
+   `working_hours` may cross midnight: a host in Karachi meeting US leads uses e.g. `"18:00-02:00"`. A slot is offered only when it is inside the host's hours and the lead's own `lead_hours` (default 08:30-18:00, weekdays), so check with `gtm calendar-check` that both overlap.
+
 4. Check what the agent would offer: `gtm calendar-check northwind --lead-tz Europe/London` (with the keys in your environment).
 
 The job log masks every key whose name contains `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD` or `MAILBOXES`.

@@ -238,3 +238,16 @@ def test_connect_url_and_code_exchange():
         assert body["code"] == ["c0de"] and body["grant_type"] == ["authorization_code"]
         return httpx.Response(200, json={"access_token": "a", "refresh_token": "r3fresh"})
     assert exchange_code("google", "cid", "sec", "c0de", "http://127.0.0.1:8765", http=_mock(handler)) == "r3fresh"
+
+
+def test_hours_that_cross_midnight_reach_us_leads():
+    karachi = rules(host_timezone="Asia/Karachi", working_hours="18:00-02:00")
+    slots = find_slots([], karachi, now_at=MON_NOON, minutes=30, lead_tz="America/New_York", count=6)
+    assert slots
+    from zoneinfo import ZoneInfo
+    for s in slots:
+        ny, khi = s.start.astimezone(ZoneInfo("America/New_York")), s.start.astimezone(ZoneInfo("Asia/Karachi"))
+        assert ny.weekday() < 5 and (ny.hour, ny.minute) >= (8, 30) and s.end.astimezone(ZoneInfo("America/New_York")).hour < 18
+        assert khi.hour >= 18 or khi.hour < 2
+    assert not find_slots([], rules(host_timezone="Asia/Karachi"), now_at=MON_NOON, minutes=30,
+                          lead_tz="America/New_York")                  # 9-5 in Karachi never meets New York

@@ -38,7 +38,7 @@ class BookingRules(BaseModel):
     calendar: str = Field("google", description="'google' or 'microsoft'.")
     calendar_id: str = "primary"
     host_timezone: str = "America/New_York"
-    working_hours: str = "09:00-17:00"
+    working_hours: str = "09:00-17:00"        # may cross midnight, e.g. "18:00-02:00"
     working_days: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4], description="0 = Monday.")
     meeting_minutes: int = 0                  # 0: the business profile's meeting length (or 30)
     buffer_minutes: int = 15
@@ -96,12 +96,16 @@ def find_slots(busy: list[tuple[datetime, datetime]], rules: BookingRules, *, no
         day = start_day + timedelta(days=offset)
         if day.weekday() not in rules.working_days:
             continue
-        day_busy = [(b0, b1) for b0, b1 in busy if b0.astimezone(host).date() == day]
+        h0, h1 = (_hm(x.strip()) for x in rules.working_hours.split("-"))
+        w1 = datetime.combine(day + timedelta(days=1) if h1 <= h0 else day, h1, tzinfo=host)
+        d0 = datetime.combine(day, time(0), tzinfo=host)          # the whole day, plus hours past midnight
+        d1 = max(w1, datetime.combine(day + timedelta(days=1), time(0), tzinfo=host))
+        day_busy = [(b0, b1) for b0, b1 in busy if d0 <= b0 < d1]
         if len(day_busy) >= rules.max_meetings_per_day:
             continue
-        h0, h1 = (_hm(x.strip()) for x in rules.working_hours.split("-"))
         t = datetime.combine(day, h0, tzinfo=host)
-        stop = datetime.combine(day, h1, tzinfo=host)
+        # Hours like "18:00-02:00" (a host in Asia meeting US leads) end the next morning.
+        stop = datetime.combine(day + timedelta(days=1) if h1 <= h0 else day, h1, tzinfo=host)
         while t + timedelta(minutes=minutes) <= stop:
             s0, s1 = t.astimezone(UTC), (t + timedelta(minutes=minutes)).astimezone(UTC)
             t += timedelta(minutes=step_minutes)
