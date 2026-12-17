@@ -1,6 +1,6 @@
 """Capacity, lead runway, test checkpoints, champion/challenger and fewer, bigger campaigns."""
 
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 
 from conftest import FakeLLM, make_critique, make_sequence
 from test_autopilot import (  # noqa: F401 - fixtures

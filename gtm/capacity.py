@@ -13,7 +13,7 @@ sequence, and `wait_business_days` more have passed for late replies.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 
 @dataclass
