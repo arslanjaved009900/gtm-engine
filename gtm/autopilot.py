@@ -41,13 +41,17 @@ from pydantic import BaseModel, Field, ValidationError
 from gtm import activity
 from gtm.agents.analyst import analyze
 from gtm.agents.critic import judge
-from gtm.agents.replies import handle_replies
+from gtm.agents.replies import handle_replies, write_follow_up
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns
+from gtm.knowledge import Knowledge
+from gtm.booking import BookingRules, MeetingBook, Slot, calendar_from_env, find_slots, mentions_times
+from gtm.crm import Pipeline as Deals
+from gtm.followups import FollowUps, referral_lead
 from gtm.leadpool import funnel, lead_pools, seed_from_pool
 from gtm.leads import LeadStore, jsonl_lines, now
 from gtm.operator import SETTINGS_VERSION, UNSUBSCRIBE_HEADER, LaunchError, LaunchRecord, sending_settings
-from gtm.sending import GAP_SETTINGS
+from gtm.sending import GAP_SETTINGS, zone_for
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, Critique, GeneralICP, Sequence
 from gtm.store import ClientStore, GateError, slugify
 
@@ -129,6 +133,10 @@ class AutopilotSettings(BaseModel):
                                                             "(read from their locations), not in sending_timezone.")
     sender_company: str = Field("", description="Company name the emails sign with, e.g. 'YuRocket'. Empty: "
                                                 "the business profile's company name.")
+    booking: BookingRules = Field(default_factory=BookingRules,
+                                  description="Book meetings on the client's calendar (off until enabled).")
+    follow_ups: bool = Field(True, description="Check in when a lead said 'not now', after a no-show, and turn "
+                                               "referrals into leads.")
 
 
 def load_settings(store: ClientStore) -> AutopilotSettings:
@@ -209,8 +217,12 @@ class OutOfBudget(Exception):
 
 class Autopilot:
     def __init__(self, pipe, settings: AutopilotSettings | None = None, missing_keys: list[str] | None = None,
-                 clock=time.monotonic, credit_usd_left: float | None = None):
+                 clock=time.monotonic, credit_usd_left: float | None = None, calendar=None,
+                 wallclock=lambda: datetime.now(timezone.utc)):
         self.pipe, self.store = pipe, pipe.store
+        self._calendar_obj = calendar          # injected in tests; otherwise read from the keys when enabled
+        self.wallclock = wallclock
+        self.deals = Deals(self.store.dir, clock=wallclock)
         self.cfg = apply_agent_modes(settings or load_settings(self.store))
         # What the customer's credits still cover, in USD of AI and lead-data cost (None: no credit limit).
         self.credit_usd_left = credit_usd_left
@@ -387,7 +399,8 @@ class Autopilot:
                 return self.report
             # Plan again after advancing: a campaign that stops or completes its list in this run
             # frees its slot, and the strategist fills it now instead of an hour later.
-            for step in (self.chat, self.replies, self.guard, self.analyze, self.plan, self.advance_all, self.plan):
+            for step in (self.chat, self.replies, self.follow_ups, self.meetings, self.guard, self.analyze,
+                         self.plan, self.advance_all, self.plan):
                 try:
                     step()
                 except OutOfBudget:
@@ -442,7 +455,11 @@ class Autopilot:
         if self.cfg.reply_mode == "off" or sender is None or not hasattr(sender, "list_replies"):
             return
         brain = self.store.load("brain", BusinessBrain)
+        cal = self._booking_state(brain)
+        kb = Knowledge(self.store.dir)
         for name, rec in self.live_campaigns():
+            leads_by_email = {lead.email.lower(): lead for lead in
+                              LeadStore(self.store.dir / "campaigns" / name).load() if lead.email}
             path = self.store.dir / "campaigns" / name / "replies.jsonl"
             seen = {json.loads(line)["reply_id"] for line in jsonl_lines(path.read_text())} \
                 if path.exists() else set()
@@ -452,18 +469,136 @@ class Autopilot:
             for i in range(0, len(new), 15):
                 self._check_budget(limits=False)
                 batch = new[i:i + 15]
-                decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain,
-                                           [{"reply_id": r["id"], "from": r["from"], "subject": r["subject"],
-                                             "text": r["text"]} for r in batch]).decisions
+                shown: dict[str, dict[str, Slot]] = {}
+                items = []
+                for r in batch:
+                    email = (r["lead_email"] or r["from"]).lower()
+                    lead = leads_by_email.get(email)
+                    context, slots = self._calendar_for(cal, email, zone_for(lead.location) if lead else None)
+                    shown[r["id"]] = slots
+                    item = {"reply_id": r["id"], "from": r["from"], "subject": r["subject"],
+                            "text": r["text"], "calendar": context}
+                    if kb:
+                        item["knowledge"] = kb.search(f"{r['subject']}\n{r['text']}")
+                    items.append(item)
+                decisions = handle_replies(self.pipe.llm, self.pipe.settings, brain, items).decisions
                 by_id = {d.reply_id: d for d in decisions}
                 with path.open("a") as f:
                     for r in batch:
                         d = by_id.get(r["id"])
                         if d is None:
                             continue
-                        f.write(json.dumps(self._act_on_reply(name, rec, r, d)) + "\n")
+                        note = self._book_or_offer(name, cal, r, d, shown.get(r["id"], {}), brain)
+                        row = self._act_on_reply(name, rec, r, d, leads_by_email)
+                        if note:
+                            row["booking"] = note
+                        if d.unanswered_question.strip():
+                            row["unanswered_question"] = d.unanswered_question.strip()
+                            if kb.log_unanswered(d.unanswered_question, r["from"], name):
+                                self.report.waiting.append(
+                                    f"the client to answer in knowledge/unanswered.md: {d.unanswered_question.strip()}")
+                        f.write(json.dumps(row) + "\n")
 
-    def _act_on_reply(self, name: str, rec: dict, r: dict, d) -> dict:
+    # ------------------------------------------------------------------ 1b. calendar
+    def _calendar(self):
+        if self._calendar_obj is None and self.cfg.booking.enabled:
+            try:
+                self._calendar_obj = calendar_from_env(self.cfg.booking, self.store.client)
+            except Exception as exc:  # noqa: BLE001 - no calendar: replies wait for a person instead
+                log.warning("Calendar not available: %s", exc)
+        return self._calendar_obj if self.cfg.booking.enabled else None
+
+    def _booking_state(self, brain: BusinessBrain) -> dict:
+        """The calendar for this run: busy times read once, the meeting length, the offers book."""
+        rules = self.cfg.booking
+        minutes = rules.meeting_minutes or getattr(brain.meeting, "duration_minutes", 0) or 30
+        state = {"rules": rules, "minutes": minutes, "calendar": None, "busy": [], "book": MeetingBook(self.store.dir)}
+        calendar = self._calendar()
+        if calendar is None:
+            if rules.enabled:
+                self.report.waiting.append("calendar keys, to offer and book real meeting times")
+            return state
+        t = self.wallclock()
+        try:
+            state["busy"] = calendar.busy(t, t + timedelta(days=rules.days_ahead + 1))
+            state["calendar"] = calendar
+        except Exception as exc:  # noqa: BLE001 - a calendar outage means people book by hand this run
+            log.warning("Could not read the calendar: %s", exc)
+            self.report.errors.append(f"calendar: {exc}")
+        return state
+
+    def _calendar_for(self, cal: dict, email: str, lead_tz: str | None) -> tuple[dict, dict[str, Slot]]:
+        """The calendar block one reply is answered with, and the slots it may name by id."""
+        rules, book = cal["rules"], cal["book"]
+        shown_tz = lead_tz or rules.host_timezone
+        booked = book.booked(email)
+        if cal["calendar"] is None:
+            return {"calendar_connected": False, "meeting_booked": bool(booked)}, {}
+        t = self.wallclock()
+        free = find_slots(cal["busy"], rules, now_at=t, minutes=cal["minutes"], lead_tz=lead_tz)
+        offered = [s for s in book.offered(email, rules.hold_offers_hours)
+                   if s.start > t + timedelta(hours=2)
+                   and not any(s.start < b1 and b0 < s.end for b0, b1 in cal["busy"])]
+        slots = {s.id: s for s in [*offered, *free]}
+        return ({"calendar_connected": True, "meeting_minutes": cal["minutes"], "lead_timezone": shown_tz,
+                 "meeting_booked": (Slot(datetime.fromisoformat(booked["start"]), datetime.fromisoformat(booked["end"]))
+                                    .label(shown_tz) if booked else ""),
+                 "offered_before": [{"slot_id": s.id, "when": s.label(shown_tz)} for s in offered],
+                 "free_slots": [{"slot_id": s.id, "when": s.label(shown_tz)} for s in free]}, slots)
+
+    def _book_or_offer(self, name: str, cal: dict, r: dict, d, slots: dict[str, Slot], brain) -> str:
+        """Book the slot the lead accepted, or remember the slots offered. A confirmation is only ever sent
+        after the booking succeeded; anything doubtful becomes a draft for a person."""
+        email = (r["lead_email"] or r["from"]).lower()
+        calendar, book, rules = cal["calendar"], cal["book"], cal["rules"]
+        if calendar is None:
+            link = (getattr(brain.meeting, "booking_link", "") or "").strip()
+            real_link = link.startswith("http")
+            if d.answer.strip() and mentions_times(d.answer) and not real_link:
+                d.needs_human = True
+                return "no calendar connected: times in the answer need a person"
+            return ""
+        if d.book_slot_id and d.needs_human:
+            # Flagged for a person (hostile, legal, an existing customer, unsure): never book on our own.
+            return f"asked for {d.book_slot_id}; not booked because the reply needs a person"
+        if d.book_slot_id:
+            slot = slots.get(d.book_slot_id)
+            if slot is None:
+                d.needs_human = True
+                return f"unknown slot {d.book_slot_id}: a person books"
+            try:
+                buf = timedelta(minutes=rules.buffer_minutes)
+                if calendar.busy(slot.start - buf, slot.end + buf):
+                    d.needs_human = True
+                    return f"{slot.id} is no longer free: a person offers new times"
+                title = rules.title or f"{getattr(brain.meeting, 'meeting_type', '') or 'Intro call'}: " \
+                                       f"{brain.company_name} <> {email.split('@')[1]}"
+                info = calendar.book(slot, title=title, attendee=email,
+                                     description=f"Booked from your reply to {brain.company_name}.\n\n{d.summary}")
+            except Exception as exc:  # noqa: BLE001 - never confirm a meeting that was not booked
+                d.needs_human = True
+                log.warning("Booking %s for %s failed: %s", slot.id, email, exc)
+                return f"booking failed ({exc}): a person books"
+            meeting = book.add(email, slot, info, campaign=name, title=title)
+            cal["busy"].append((slot.start, slot.end))
+            self.deals.move(email, "meeting_booked", f"booked {slot.start.isoformat()}", campaign=name,
+                            meeting=meeting)
+            self.deals.set_next(email, "meeting", slot.start)
+            FollowUps(self.store.dir, clock=self.wallclock).cancel(email, "meeting booked")
+            self.report.actions.append(f"{name}: booked a meeting with {email} for {slot.label(rules.host_timezone)}")
+            self._emit("meeting.booked", name, email=email, start=slot.start.isoformat())
+            return f"booked {slot.id}"
+        offered = [slots[i] for i in d.offered_slot_ids if i in slots]
+        if d.offered_slot_ids and len(offered) != len(d.offered_slot_ids):
+            d.needs_human = True
+            return "the answer offers times that are not free: a person checks"
+        if offered:
+            book.offer(email, offered)
+            self.deals.set_next(email, "waiting for them to pick a time", self.wallclock() + timedelta(days=3))
+            return "offered " + ", ".join(s.id for s in offered)
+        return ""
+
+    def _act_on_reply(self, name: str, rec: dict, r: dict, d, leads_by_email: dict | None = None) -> dict:
         sender = self._sender()
         lead = r["lead_email"] or r["from"]
         row = {"reply_id": r["id"], "at": now(), "from": r["from"], "category": d.category, "summary": d.summary,
@@ -493,8 +628,125 @@ class Autopilot:
                                            f"in {name}")
         if d.category == "interested":
             self.report.actions.append(f"{name}: positive reply from {r['from']}")
+        try:
+            self._after_reply(name, r, d, lead, leads_by_email or {})
+        except Exception as exc:  # noqa: BLE001 - the pipeline and follow-ups must not lose the reply itself
+            log.warning("Pipeline update for %s failed: %s", lead, exc)
         self._emit("reply.handled", name, category=d.category, status=row["status"], needs_human=d.needs_human)
         return row
+
+    def _after_reply(self, name: str, r: dict, d, lead: str, leads_by_email: dict) -> None:
+        """Pipeline stage, follow-ups the lead asked for, and a referral turned into a lead."""
+        known = leads_by_email.get(lead.lower())
+        if known:
+            self.deals.deal(lead, campaign=name, name=f"{known.first_name} {known.last_name}".strip(),
+                            company=known.company_name)
+        self.deals.on_reply(lead, d.category, d.summary, campaign=name, needs_human=d.needs_human)
+        if not self.cfg.follow_ups:
+            return
+        fu = FollowUps(self.store.dir, clock=self.wallclock)
+        if d.category == "not_now" and d.follow_up_days > 0:
+            item = fu.schedule(email=lead, campaign=name, days=d.follow_up_days, kind="not_now",
+                               reason=d.summary, reply=r)
+            self.deals.set_next(lead, "check in as they asked", datetime.fromisoformat(item["due"]))
+        elif d.category in STOP or d.category in ("wrong_person", "interested", "question", "objection"):
+            fu.cancel(lead, f"replied: {d.category}")
+        if d.category == "referral" and d.referred_contact:
+            self._add_referral(name, d.referred_contact, known, lead)
+
+    def _add_referral(self, name: str, referred: str, referrer, referrer_email: str) -> None:
+        new = referral_lead(referred, referrer, referrer_email)
+        if new is None:
+            self.deals.set_next(referrer_email, f"find an email for the referral: {referred[:80]}",
+                                self.wallclock(), owner="you")
+            self.report.waiting.append(f"a person to find an email for a referral in {name}")
+            return
+        if self._campaign(name).stop_reason:
+            self.deals.set_next(referrer_email, f"contact the referral {new.email} (campaign {name} is stopped)",
+                                self.wallclock(), owner="you")
+            self.report.waiting.append(f"a person to contact referral {new.email} from {name}")
+            return
+        store = LeadStore(self.store.dir / "campaigns" / name)
+        leads = store.load()
+        suppressed = (self.store.dir / "suppression.txt").read_text().split() \
+            if (self.store.dir / "suppression.txt").exists() else []
+        if new.email in {lead.email.lower() for lead in leads} or new.email in suppressed \
+                or new.email.split("@")[1] in suppressed:
+            return
+        verifier = self.pipe.providers.verifier
+        if verifier is None:
+            self.deals.set_next(referrer_email, f"verify and contact the referral {new.email}", self.wallclock(),
+                                owner="you")
+            self.report.waiting.append(f"an email verifier key, to add referral {new.email} in {name}")
+            return
+        # Verified here, so the live campaign picks it up (qualify, research, launch) even when its
+        # list is already full and the list builder no longer runs.
+        new.verification = verifier.verify(new.email)
+        if new.verification not in ("verified", "catch_all"):
+            self.report.actions.append(f"{name}: referral {new.email} not added (email {new.verification})")
+            return
+        new.move("verified")
+        leads.append(new)
+        store.save(leads)
+        self.report.actions.append(f"{name}: added referral {new.email} to the list")
+        self._emit("lead.referral", name, email=new.email, referred_by=referrer_email)
+
+    # ------------------------------------------------------------------ 1c. follow-ups and meetings
+    def follow_ups(self) -> None:
+        """Check-ins that came due: written by the Follow-up writer, sent or drafted like any answer."""
+        if not self.cfg.follow_ups or self.cfg.reply_mode == "off":
+            return
+        fu = FollowUps(self.store.dir, clock=self.wallclock)
+        due = fu.due()
+        if not due:
+            return
+        activity.step("reply_handler", f"Writing {len(due)} follow-ups")
+        brain = self.store.load("brain", BusinessBrain)
+        cal = self._booking_state(brain)
+        sender = self._sender()
+        for item in due:
+            self._check_budget(limits=False)
+            context, slots = self._calendar_for(cal, item["email"], None)
+            draft = write_follow_up(self.pipe.llm, self.pipe.settings, brain,
+                                    {k: item[k] for k in ("kind", "reason", "created_at", "due")}, context)
+            if not draft.answer.strip():
+                fu.close(item, "skipped", "the writer judged a follow-up unwelcome")
+                continue
+            needs_human = draft.needs_human or (cal["calendar"] is None and mentions_times(draft.answer))
+            row = {"reply_id": f"followup:{item['email']}:{item['due']}", "at": now(), "from": item["email"],
+                   "category": f"follow_up_{item['kind']}", "summary": item["reason"], "answer": draft.answer,
+                   "needs_human": needs_human, "status": "draft", "subject": item["subject"],
+                   "reply_to_id": item["reply_id"], "eaccount": item["eaccount"]}
+            if (self.cfg.reply_mode == "send" and not needs_human and sender is not None
+                    and item["reply_id"] and item["eaccount"]):
+                sender.send_reply(reply_to_id=item["reply_id"], eaccount=item["eaccount"],
+                                  subject=item["subject"], text=draft.answer)
+                row["status"] = "answered"
+                self.report.actions.append(f"{item['campaign']}: sent a {item['kind'].replace('_', ' ')} "
+                                           f"follow-up to {item['email']}")
+            else:
+                self.report.waiting.append(f"a person to send follow-up drafts in {item['campaign']}")
+            path = self.store.dir / "campaigns" / item["campaign"] / "replies.jsonl"
+            if path.parent.exists():
+                with path.open("a") as f:
+                    f.write(json.dumps(row) + "\n")
+            fu.close(item, row["status"])
+            self.deals.set_next(item["email"], "waiting for their answer", self.wallclock() + timedelta(days=5))
+
+    def meetings(self) -> None:
+        """Meetings that ended: ask a person once whether the lead showed up (see `gtm meeting`)."""
+        book = MeetingBook(self.store.dir)
+        changed = False
+        for m in book.ended_unanswered(self.wallclock()):
+            if m.get("asked"):
+                continue
+            m["asked"] = now()
+            changed = True
+            self.deals.set_next(m["email"], "did they show up? run `gtm meeting ... held|no-show`",
+                                self.wallclock(), owner="you")
+            self.report.waiting.append(f"a person to say whether {m['email']} showed up")
+        if changed:
+            book.save()
 
     def _suppress(self, value: str) -> None:
         path = self.store.dir / "suppression.txt"

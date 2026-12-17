@@ -342,11 +342,24 @@ class ReplyDecision(BaseModel):
     answer: str = Field(description="Plain-text answer to send, or empty string when none is needed.")
     needs_human: bool
     follow_up_days: int = Field(description="Days until a follow-up for not_now / out_of_office; 0 if none.")
-    referred_contact: str = Field(description="Name or email of the person they referred to, or empty.")
+    referred_contact: str = Field(description="Name and email of the person they referred to, as given "
+                                              "(e.g. 'Sarah Lee <sarah@acme.com>'), or empty.")
+    offered_slot_ids: list[str] = Field(description="slot_id of every time your answer offers, copied from the "
+                                                    "reply's calendar.free_slots; empty when the answer offers none.")
+    book_slot_id: str = Field(description="slot_id from calendar.offered_before or calendar.free_slots that the "
+                                          "lead clearly accepted or asked for; empty otherwise.")
+    unanswered_question: str = Field(description="The lead's question, in one line, when neither the business "
+                                                 "brain nor the reply's knowledge passages answer it; empty otherwise.")
 
 
 class ReplyDecisions(BaseModel):
     decisions: list[ReplyDecision]
+
+
+class FollowUpDraft(BaseModel):
+    """A check-in written when a follow-up the lead asked for comes due."""
+    answer: str = Field(description="Plain-text follow-up as the sender persona, 25-80 words, or empty to skip.")
+    needs_human: bool = Field(description="True when a person should read it before it is sent.")
 
 
 class CampaignVerdict(BaseModel):

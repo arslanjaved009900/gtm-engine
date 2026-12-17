@@ -151,6 +151,52 @@ gtm autopilot northwind --once      # one full run by hand
 
 All Phase 2 limits still apply in code: verified emails only, suppression, credit caps, the Guardian's caps and pauses (only a person lifts a Guardian pause).
 
+## Phase 4: meetings, pipeline, follow-ups and our own sender
+
+All of this is off or harmless by default: a client with no `booking` block and no `GTM_SENDER` runs exactly as in Phase 3.
+
+**Booking meetings.** Add a `booking` block to `autopilot.json`:
+
+```json
+{"booking": {"enabled": true, "calendar": "google", "calendar_id": "primary",
+             "host_timezone": "America/New_York", "working_hours": "09:00-17:00",
+             "meeting_minutes": 30, "max_meetings_per_day": 4}}
+```
+
+When a lead is interested, the Reply Handler offers three free times from the client's calendar (spread over different days, inside the lead's own working hours). When the lead picks one, the engine checks the slot is still free and books it with an invite and a Meet or Teams link. Nothing is booked for a reply flagged for a person (hostile, legal, an existing customer), and nothing is ever booked on a time the agent made up: an unknown slot, a slot taken meanwhile, or times written with no calendar connected all become a draft for a person. **Booking happens even when `reply_mode` is `draft`** (the invite goes out; the reply text stays a draft). Calendar keys are environment variables, never files: `GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`, `GOOGLE_CALENDAR_REFRESH_TOKEN`, or `MS_CALENDAR_CLIENT_ID`, `MS_CALENDAR_CLIENT_SECRET`, `MS_CALENDAR_REFRESH_TOKEN`, `MS_CALENDAR_TENANT`, `MS_CALENDAR_MAILBOX` (add `_<CLIENT>` to any of them for one client). Offers and meetings are kept in `meetings.json`.
+
+**Pipeline.** Every reply moves the lead's deal in `crm/deals.json` (contacted, replied, interested, nurture, meeting booked, meeting held, qualified, won, lost; forward only). After a meeting ends the engine asks a person once how it went:
+
+```bash
+gtm pipeline northwind                                   # deals by stage, next actions due
+gtm meeting northwind dana@acme.com held --by arslan      # or no-show / cancelled
+```
+
+**Results report.** `gtm report northwind --days 7 --tz America/New_York` writes `reports/results-<date>.md` and `.json`: meetings booked, held and no-shows, replies and positive replies by campaign, meetings coming up, the pipeline, drafts waiting for a person, follow-ups due, and the questions the knowledge centre could not answer. It reads only the client folder, so it needs no keys.
+
+**Follow-ups** (`"follow_ups": true`, the default). A "not now" gets a check-in on the date the lead gave; a no-show gets a reschedule note; a referral ("talk to Sam, sam@acme.com") becomes a new lead, checked against suppression and existing leads and verified at once, so the live campaign picks it up even when its list is full (a stopped campaign hands it to a person). Follow-ups are written by the `follow_up` skill and obey `reply_mode` like replies do. They are kept in `followups.json`.
+
+**Knowledge centre.** Put the client's own documents as `.md` or `.txt` files in `knowledge/` in the client folder: FAQ, pricing rules, security answers, integrations, case studies. For each reply the Reply Handler gets the few most relevant passages (BM25 search, no outside service) next to the business brain, and answers only from those two. A question neither covers becomes a draft for a person and is added once to `knowledge/unanswered.md`; when the client writes the answer into any file there, every later lead gets it.
+
+**Our own sender** (instead of Instantly). Set `GTM_SENDER=native` (or `GTM_SENDER_<CLIENT>=native`) and give the inboxes as JSON in `MAILBOXES` (or `MAILBOXES_<CLIENT>`):
+
+```json
+[{"email": "dana@getnorthwind.com", "name": "Dana Reyes", "password": "...",
+  "smtp_host": "smtp.gmail.com", "smtp_port": 465, "imap_host": "imap.gmail.com",
+  "daily_limit": 25, "warmup_score": 92}]
+```
+
+It sends over SMTP and reads replies, bounces and out-of-office mail over IMAP. It keeps the campaign's days and hours in the lead's time zone, the campaign total and each inbox's daily limit, 9 to 15 minutes between emails from one inbox, and one campaign per person. Follow-ups go in the same thread; a reply stops the sequence. `GTM_UNSUBSCRIBE_URL` adds a one-click unsubscribe link (otherwise a mailto), signed with `GTM_UNSUBSCRIBE_SECRET`. Daily limits count the last 24 hours, and the worker and the autopilot take a file lock before changing campaign state. Instantly (or Treg) is still needed to verify emails. Warmup is not included: warm inboxes with a partner first.
+
+The native sender keeps its state in the client folder (`native/`), so it needs **one long-running host** where that folder lives, running both the worker and the hourly autopilot:
+
+```bash
+gtm send-worker northwind                 # loop: read replies, send what is due, every 60s
+gtm send-worker northwind --once          # one pass
+```
+
+The hourly GitHub Actions job alone cannot run it, because the worker has to run every minute against the same folder.
+
 ## Lead source without Apollo
 
 With no Apollo key (or `GTM_PEOPLE_SOURCE=treg`), the List Builder searches people through Treg's routed `treg.people.search` (27 providers, cheapest first; `gtm/providers/treg_search.py`). Each call asks for 25 rows and is capped at `GTM_TREG_SEARCH_MAX_COST` (default $0.50) with `X-Treg-Route-Max-Cost`. It runs one location of the campaign target at a time, and keeps Treg's page cursor in `treg_cursors.json` in the client folder so the next run continues. Emails still come from `treg.people.email.find` under the cost rule below, and are verified before anyone is emailed. Treg spend is recorded per job next to Claude's.
