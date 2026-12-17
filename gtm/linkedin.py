@@ -52,6 +52,15 @@ HARD_MAX_INVITES = 25            # per account per day, whatever the settings sa
 HARD_MAX_MESSAGES = 50
 DEFAULT_INVITES = 10
 DEFAULT_MESSAGES = 20
+# Light touches used by sequence trees (gtm/sequence.py): profile visits, follows and post likes have their
+# own, conservative daily caps per account.
+HARD_MAX_VISITS = 40
+HARD_MAX_FOLLOWS = 20
+HARD_MAX_LIKES = 20
+# action kind -> (today's counter in linkedin/state.json, the account's daily setting)
+KINDS = {"invite": ("invites_today", "daily_invites"), "message": ("messages_today", "daily_messages"),
+         "visit": ("visits_today", "daily_visits"), "follow": ("follows_today", "daily_follows"),
+         "like": ("likes_today", "daily_likes")}
 DEFAULT_HOURS = "09:00-18:00"
 PAUSE_HOURS = 48                 # rest after LinkedIn pushes back
 INVITE_EXPIRE_DAYS = 30          # an invitation not accepted by then ends the lead's LinkedIn steps
@@ -123,6 +132,7 @@ def save_copy(campaign_dir: Path, copy, issues: list) -> None:
     old = load_copy(campaign_dir)
     _save(Path(campaign_dir) / "linkedin_copy.json", {
         "invite_note": copy.invite_note, "message_1": copy.message_1, "message_2": copy.message_2,
+        **{f"message_{i}": text for i, text in enumerate(getattr(copy, "extra_messages", None) or [], start=3)},
         "approved": False, "claims": [c.model_dump() for c in copy.claims],
         "notes_for_reviewer": copy.notes_for_reviewer, "issues": [i.model_dump() for i in issues],
         "version": int(old.get("version") or 0) + 1, "written_at": now()})
@@ -153,6 +163,9 @@ def accounts(client_dir: Path, default_tz: str = "America/New_York") -> list[dic
         out.append({"account_id": str(a["account_id"]), "name": str(a.get("name") or a["account_id"]),
                     "daily_invites": cap("daily_invites", DEFAULT_INVITES, HARD_MAX_INVITES),
                     "daily_messages": cap("daily_messages", DEFAULT_MESSAGES, HARD_MAX_MESSAGES),
+                    "daily_visits": cap("daily_visits", HARD_MAX_VISITS, HARD_MAX_VISITS),
+                    "daily_follows": cap("daily_follows", HARD_MAX_FOLLOWS, HARD_MAX_FOLLOWS),
+                    "daily_likes": cap("daily_likes", HARD_MAX_LIKES, HARD_MAX_LIKES),
                     "timezone": _zone(a.get("timezone") or default_tz, _zone(default_tz)),
                     "working_hours": a.get("working_hours") or DEFAULT_HOURS,
                     "enabled": bool(a.get("enabled", True))})
@@ -220,6 +233,9 @@ class AccountBook:
         day = at.astimezone(ZoneInfo(acc["timezone"])).date().isoformat()
         if e["day"] != day:
             e.update(day=day, invites_today=0, messages_today=0)
+            for counter, _ in KINDS.values():
+                if counter in e:
+                    e[counter] = 0
         if e["status"] == "paused" and (_at(e["paused_until"]) or at) <= at:
             e.update(status="ok", paused_until="", reason="")
         if e.get("invites_paused_until") and (_at(e["invites_paused_until"]) or at) <= at:
@@ -228,15 +244,15 @@ class AccountBook:
 
     def left(self, acc: dict, kind: str, at: datetime) -> int:
         e = self.entry(acc, at)
-        if kind == "invite":
-            if e.get("invites_paused_until"):
-                return 0
-            return max(0, acc["daily_invites"] - int(e["invites_today"]))
-        return max(0, acc["daily_messages"] - int(e["messages_today"]))
+        if kind == "invite" and e.get("invites_paused_until"):
+            return 0
+        counter, setting = KINDS.get(kind, KINDS["message"])
+        return max(0, int(acc.get(setting, 0)) - int(e.get(counter, 0)))
 
     def record(self, acc: dict, kind: str, at: datetime) -> None:
         e = self.entry(acc, at)
-        e["invites_today" if kind == "invite" else "messages_today"] += 1
+        counter = KINDS.get(kind, KINDS["message"])[0]
+        e[counter] = int(e.get(counter, 0)) + 1
         e["last_action_at"] = _iso(at)
 
     def pause(self, acc: dict, reason: str, at: datetime) -> None:
@@ -317,25 +333,37 @@ class LinkedInRunner:
         return (self.store.read_brief(name) or {}).get("name", name)
 
     # ----- entry ----------------------------------------------------------------
-    def run(self) -> None:
-        enabled = [n for n in self.ap.campaigns() if linkedin_enabled(self._cdir(n))]
-        tracked = [n for n in self.ap.campaigns() if (self._cdir(n) / "linkedin_state.json").exists()]
-        if not enabled and not tracked:
-            return
+    def prepare(self, wanted: list[str]) -> bool:
+        """Accounts, the Unipile client and the account book. False (with a plain ask in the run report
+        when `wanted` names campaigns that need LinkedIn) when LinkedIn cannot run now."""
         self.accts = {a["account_id"]: a for a in accounts(self.dir, self.ap.cfg.booking.host_timezone)}
         if not any(a["enabled"] for a in self.accts.values()):
-            if enabled:
-                self._wait("a LinkedIn account: connect one on the LinkedIn page to run LinkedIn in "
-                           + ", ".join(enabled))
-            return
+            if wanted:
+                self._wait("a LinkedIn account: connect one in Settings → Integrations to run LinkedIn in "
+                           + ", ".join(wanted))
+            return False
         if self.client is None:
             self.client = Unipile.from_env(self.store.client)
         if self.client is None:
-            self._wait("the Unipile API key (UNIPILE_API_KEY) on the admin keys page, to run LinkedIn")
+            if wanted:
+                self._wait("the Layveo team to finish the LinkedIn set-up (the LinkedIn service key is not "
+                           "saved yet), to run LinkedIn")
+            return False
+        self.book = AccountBook(self.dir)
+        return True
+
+    def run(self) -> None:
+        from gtm.sequence import present as has_tree
+        # A campaign with an outreach tree (sequence.json) is run by gtm/sequence.py; here it only gets
+        # replies, stops and acceptances like every other tracked campaign.
+        enabled = [n for n in self.ap.campaigns() if linkedin_enabled(self._cdir(n)) and not has_tree(self._cdir(n))]
+        tracked = [n for n in self.ap.campaigns() if (self._cdir(n) / "linkedin_state.json").exists()]
+        if not enabled and not tracked:
+            return
+        if not self.prepare(enabled):
             return
         from gtm import activity
         activity.step("operator", "Working on LinkedIn")
-        self.book = AccountBook(self.dir)
         try:
             self._check_accounts()
             for name in enabled:
@@ -351,6 +379,7 @@ class LinkedInRunner:
                 self._save_state(name)
             self.book.save()
             self._summary()
+            self.ap.__dict__["linkedin_slept"] = self.slept
 
     def _summary(self) -> None:
         c = self.counts
@@ -364,7 +393,7 @@ class LinkedInRunner:
                 self._wait(f"LinkedIn account {acc['name']} to rest until {e['paused_until'][:16].replace('T', ' ')} "
                            f"UTC (LinkedIn pushed back: {e.get('reason', '')[:120]})")
             elif e.get("status") == "disconnected":
-                self._wait(f"a person to reconnect LinkedIn account {acc['name']} on the LinkedIn page")
+                self._wait(f"a person to reconnect LinkedIn account {acc['name']} in Settings → Integrations")
             elif e.get("invites_paused_until"):
                 self._wait(f"LinkedIn account {acc['name']} to send invitations again after "
                            f"{e['invites_paused_until'][:16].replace('T', ' ')} UTC (LinkedIn's invitation limit)")
@@ -754,7 +783,7 @@ class LinkedInRunner:
         """Approved LinkedIn copy. Missing: the Copywriter writes it. With the Reviewer on auto, copy
         that passes the code checks is approved like the emails (only once the emails are approved)."""
         from gtm.checks import check_linkedin
-        from gtm.schemas import BusinessBrain, LinkedInCopy, Sequence
+        from gtm.schemas import BusinessBrain, Sequence
         ap, cdir = self.ap, self._cdir(name)
         copy = load_copy(cdir)
         if not copy:
@@ -769,9 +798,8 @@ class LinkedInRunner:
             copy = load_copy(cdir)
         if copy.get("approved"):
             return copy
-        model = LinkedInCopy(invite_note=copy.get("invite_note", ""), message_1=copy.get("message_1", ""),
-                             message_2=copy.get("message_2", ""), claims=copy.get("claims") or [],
-                             notes_for_reviewer="")
+        from gtm.sequence import copy_model
+        model = copy_model(copy)
         seq = self.store.load("sequence", Sequence, campaign=name) if self.store.versions("sequence", name) else None
         blocking = [i for i in check_linkedin(model, brain=self.store.load("brain", BusinessBrain), seq=seq)
                     if i.severity == "block"]
@@ -1010,7 +1038,7 @@ def send_in_chat(ap, campaign: str, row: dict, text: str) -> dict:
         SendLater = RuntimeError
     client = getattr(ap, "linkedin_client", None) or Unipile.from_env(ap.store.client)
     if client is None:
-        raise SendLater("the Unipile API key (UNIPILE_API_KEY) is not set")
+        raise SendLater("LinkedIn is not set up yet (the LinkedIn service key is missing)")
     acc = {a["account_id"]: a for a in accounts(ap.store.dir, ap.cfg.booking.host_timezone)}.get(row.get("account_id"))
     if acc is None or not acc["enabled"] or not row.get("chat_id"):
         raise RuntimeError("the LinkedIn account of this conversation is not connected or switched off")

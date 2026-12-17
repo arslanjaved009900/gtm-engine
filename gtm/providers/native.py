@@ -76,6 +76,23 @@ AUTH_FAILURES_TO_SUSPEND = 3     # sign-in failures in a row before a mailbox is
 RETRY_SUSPENDED_HOURS = 24       # a suspended mailbox is tried again once a day (its password may be fixed)
 MIN_HEALTHY = 2                  # fewer healthy mailboxes than this: tell a person
 MIN_SPARE_SHARE = 0.10           # spare daily capacity under 10%: tell a person
+# A mailbox with no warmup score yet (Google / Microsoft sign-in, newly bought mailboxes) is not refused: it
+# starts at RAMP_START emails a day and adds RAMP_STEP every RAMP_DAYS from its first send, up to its limit.
+RAMP_START, RAMP_STEP, RAMP_DAYS = 5, 5, 3
+
+
+def ramp_limit(box: "Mailbox", state: dict, at: datetime) -> int:
+    """Today's daily limit for a mailbox: its own limit, or the ramp while its warmup score is unknown."""
+    if box.warmup_score is not None:
+        return box.daily_limit
+    first = state.get("first_send_at")
+    days = (at - datetime.fromisoformat(first)).days if first else 0
+    return min(box.daily_limit, RAMP_START + RAMP_STEP * max(0, days // RAMP_DAYS))
+
+
+# A campaign whose payload has "driven": true is run step by step by an outreach tree (gtm/sequence.py):
+# a lead waits (next_at = HELD) until send_step() makes one email due, and waits again after it is sent.
+HELD = "9999-12-31T00:00:00+00:00"
 AUTH_ERROR = re.compile(r"authenticat|AUTHENTICATIONFAILED|invalid credentials|username and password|"
                         r"login failed|\b535\b|\b534\b", re.I)
 
@@ -431,7 +448,8 @@ class NativeSender:
                 n_variants = len(c["payload"]["sequences"][0]["steps"][0]["variants"])
                 box = min(healthy, key=lambda e: (load.get(e, 0), healthy.index(e)))   # balanced
                 load[box] = load.get(box, 0) + 1
-                c["leads"][addr] = {"lead": lead, "step": 0, "next_at": self.clock().isoformat(),
+                c["leads"][addr] = {"lead": lead, "step": 0,
+                                    "next_at": HELD if c["payload"].get("driven") else self.clock().isoformat(),
                                     "mailbox": box,
                                     "variant": _variant_for(addr, n_variants), "message_ids": [],
                                     "status": "active", "subject": ""}
@@ -539,6 +557,26 @@ class NativeSender:
                 entry["next_at"] = until.isoformat()
                 entry["paused_until"] = until.isoformat()
                 self._store(c)
+            return True
+
+    def send_step(self, campaign_id: str, lead: dict, step: int) -> bool:
+        """Outreach trees: make email `step` (1-based) of the campaign due now for this lead, adding the lead
+        first when needed. It goes out on the next tick, within every mailbox limit and the sending window.
+        False when the lead cannot get it (blocked, in another campaign, finished, replied or bounced)."""
+        with self._locked():
+            addr = (lead.get("email") or "").lower()
+            if addr not in self._load(campaign_id)["leads"]:
+                self.add_leads(campaign_id, [lead])
+            c = self._load(campaign_id)
+            entry = c["leads"].get(addr)
+            steps = c["payload"]["sequences"][0]["steps"]
+            if entry is None or entry["status"] != "active" or not 1 <= step <= len(steps):
+                return False
+            entry["step"] = step - 1
+            away = entry.get("paused_until")              # an out-of-office lead keeps its return date
+            entry["next_at"] = max(self.clock(), datetime.fromisoformat(away)).isoformat() if away \
+                else self.clock().isoformat()
+            self._store(c)
             return True
 
     # ----- mailbox health ---------------------------------------------------------
@@ -802,8 +840,9 @@ class NativeSender:
                     continue
                 s = state.setdefault(box.email, {})
                 s.setdefault("sends", [])
-                cap = min(box.daily_limit, per_box_cap) if per_box_cap else box.daily_limit
-                if len(s["sends"]) >= box.daily_limit or \
+                box_limit = ramp_limit(box, s, t)
+                cap = min(box_limit, per_box_cap) if per_box_cap else box_limit
+                if len(s["sends"]) >= box_limit or \
                         sum(1 for x in s["sends"] if x[1] == c["id"]) >= cap:
                     continue
                 if s.get("next_ok_at") and datetime.fromisoformat(s["next_ok_at"]) > t:
@@ -837,10 +876,12 @@ class NativeSender:
                 entry["step"] += 1
                 delay_days = int(step.get("delay") or 0)
                 if entry["step"] < len(steps):
-                    entry["next_at"] = (t + timedelta(days=max(1, delay_days))).isoformat()
+                    entry["next_at"] = HELD if c["payload"].get("driven") else \
+                        (t + timedelta(days=max(1, delay_days))).isoformat()
                 else:
                     entry["status"] = "completed"
                 s["sends"].append([t.isoformat(), c["id"]])
+                s.setdefault("first_send_at", t.isoformat())
                 sent_today += 1
                 gap = EMAIL_GAP_MIN + self.rng.uniform(0, RANDOM_WAIT_MAX)
                 s["next_ok_at"] = (t + timedelta(minutes=gap)).isoformat()

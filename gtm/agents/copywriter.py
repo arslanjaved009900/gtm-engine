@@ -11,7 +11,8 @@ from gtm.schemas import (BusinessBrain, CampaignBrief, CampaignICP, Challenger, 
 
 def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
                    brief: CampaignBrief, previous: Sequence | None = None,
-                   critique: Critique | None = None) -> Sequence:
+                   critique: Critique | None = None, steps: int = 0) -> Sequence:
+    """`steps`: the campaign's outreach steps send emails 1..steps (0: no say, 3-4 as usual)."""
     parts = [
         block("business_brain", brain),
         block("campaign_icp", campaign_icp),
@@ -29,6 +30,8 @@ def write_sequence(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_
             f"Write the sequence for campaign '{brief.name}'. Sender: {brain.sender_persona.name}, "
             f"{brain.sender_persona.title}. CTA type: {brief.cta_type}."
         )
+    if steps > 3:
+        parts.append(f"The campaign's outreach steps send emails 1 to {steps}: write exactly {steps} steps.")
     return llm.structured(system=skill("copywriter"), prompt="\n\n".join(parts),
                           schema=Sequence, effort=settings.effort["copywriter"])
 
@@ -61,15 +64,26 @@ def write_challenger(llm: LLM, settings: Settings, brain: BusinessBrain, campaig
 
 
 def write_linkedin(llm: LLM, settings: Settings, brain: BusinessBrain, campaign_icp: CampaignICP,
-                   brief: CampaignBrief, seq: Sequence, previous: LinkedInCopy | None = None,
-                   issues: list[CritiqueIssue] | None = None) -> LinkedInCopy:
-    """The LinkedIn invitation note and two messages, in the same voice and on the same proof as the emails."""
+                   brief: CampaignBrief, seq: Sequence | None, previous: LinkedInCopy | None = None,
+                   issues: list[CritiqueIssue] | None = None, keys: list[str] | None = None) -> LinkedInCopy:
+    """The LinkedIn invitation note and messages, in the same voice and on the same proof as the emails.
+    `seq` is None for a LinkedIn-only campaign; `keys` are the copy keys its outreach steps use."""
     parts = [
         block("business_brain", brain),
         block("campaign_icp", campaign_icp),
         block("campaign_brief", brief),
-        block("email_sequence", seq),
+        block("email_sequence", seq if seq is not None else
+              "None: this campaign runs on LinkedIn only. Use only the standard placeholders "
+              "(first_name, last_name, company_name, title, sender_first_name, sender_company)."),
     ]
+    if keys:
+        extra = [k for k in keys if k.startswith("message_") and k[8:].isdigit() and int(k[8:]) > 2]
+        parts.append(block("texts_the_outreach_steps_use", keys))
+        if "invite_note" not in keys:
+            parts.append("The outreach steps send the invitation without a note: set invite_note to ''.")
+        if extra:
+            parts.append(f"Also write {', '.join(extra)} in extra_messages, in that order: each a short, new "
+                         "follow-up (20-60 words) that builds on the one before.")
     if previous and issues:
         parts += [block("previous_draft", previous),
                   block("problems", [i.model_dump() for i in issues]),

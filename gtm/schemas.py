@@ -253,8 +253,11 @@ class LinkedInCopy(BaseModel):
                                          "in; no links. Empty string to invite without a note.")
     message_1: str = Field(description="First message after they accept: 40-90 words, plain text, one easy ask.")
     message_2: str = Field(description="One follow-up if they do not answer: 20-60 words, a new angle, or empty.")
+    extra_messages: list[str] = Field(description="message_3, message_4, ... in order, only when the campaign's "
+                                                  "outreach steps ask for them; otherwise an empty list.")
     claims: list[Claim] = Field(description="Every factual claim in the three texts, with its proof id.")
     notes_for_reviewer: str
+    fill_older_files = _fill_missing(extra_messages=[])
 
 
 class CritiqueIssue(BaseModel):
@@ -343,9 +346,9 @@ class PlannedCampaign(BaseModel):
                     "standing pain; lead_pool: re-targets one of the lead_pools, with no new search.")
     from_pool: str = Field(description="The pool_id this campaign uses when campaign_type is lead_pool; "
                                        "otherwise an empty string.")
-    channels: Literal["email", "email+linkedin"] = Field(
-        "email", description="email+linkedin adds LinkedIn invites and messages; only when linkedin_accounts "
-                             "says the client has a connected LinkedIn account.")
+    channels: Literal["email", "email+linkedin", "linkedin"] = Field(
+        "email", description="One of channels_available.allowed: email, email+linkedin (LinkedIn invites and "
+                             "messages too) or linkedin (LinkedIn only, no emails).")
     estimated_audience: int = Field(description="How many people the lead source can likely find for this "
                                                    "slice; it should cover at least `weeks_of_sending` weeks.")
     widen_options: list[str] = Field(description="Ways to widen this same campaign when its search runs out, "

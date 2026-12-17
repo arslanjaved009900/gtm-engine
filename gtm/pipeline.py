@@ -28,6 +28,7 @@ from gtm.guardian import Decision, GuardianState, monitor, preflight
 from gtm.gates import gate
 from gtm.leads import Lead, LeadStore
 from gtm.listbuilder import ListBuilder, ListReport, Suppression
+from gtm.sequence import copy_keys, email_steps_used, load as load_tree, uses_linkedin
 from gtm.operator import (VAR_RE, LaunchError, LaunchRecord, build_campaign, build_sequences, campaign_daily_limit,
                           lead_payload, ready_leads, sender_first_name, sending_settings)
 from gtm.sending import GAP_SETTINGS, Capacity, Schedule, plan_capacity, plan_schedule
@@ -136,7 +137,8 @@ class Pipeline:
         critique = None
         rounds = 0
         for rounds in range(1, self.settings.max_revision_rounds + 2):
-            seq = write_sequence(self.llm, self.settings, brain, cicp, brief, previous=seq, critique=critique)
+            seq = write_sequence(self.llm, self.settings, brain, cicp, brief, previous=seq, critique=critique,
+                                 steps=email_steps_used(load_tree(self.store.dir / "campaigns" / campaign)))
             critique = critique_sequence(self.llm, self.settings, seq, brain, cicp, brief)
             verdict = judge(critique, self.settings)
             log.info("Copy round %d: %s", rounds, "pass" if verdict.passed else "; ".join(verdict.reasons))
@@ -145,7 +147,8 @@ class Pipeline:
         seq_v = self.store.save("sequence", seq, campaign=campaign)
         crit_v = self.store.save("critique", critique, campaign=campaign)
         from gtm import linkedin
-        if linkedin.linkedin_enabled(self.store.dir / "campaigns" / campaign) and \
+        if (linkedin.linkedin_enabled(self.store.dir / "campaigns" / campaign)
+                or uses_linkedin(load_tree(self.store.dir / "campaigns" / campaign))) and \
                 (feedback.strip() or not linkedin.copy_approved(self.store.dir / "campaigns" / campaign)):
             try:                               # the emails stand even if the LinkedIn steps fail
                 self.write_linkedin_copy(campaign, feedback=feedback, seq=seq)
@@ -230,10 +233,13 @@ class Pipeline:
         brain = self.store.load("brain", BusinessBrain)
         cicp = self.store.load("campaign_icp", CampaignICP, campaign=campaign)
         brief = with_feedback(CampaignBrief.model_validate(self.store.read_brief(campaign)), feedback)
-        seq = seq or self.store.load("sequence", Sequence, campaign=campaign)
+        if seq is None and self.store.versions("sequence", campaign):   # LinkedIn-only trees have no emails
+            seq = self.store.load("sequence", Sequence, campaign=campaign)
+        keys = copy_keys(load_tree(self.store.dir / "campaigns" / campaign))
         copy, issues = None, None
         for _ in range(self.settings.max_revision_rounds + 1):
-            copy = write_linkedin(self.llm, self.settings, brain, cicp, brief, seq, previous=copy, issues=issues)
+            copy = write_linkedin(self.llm, self.settings, brain, cicp, brief, seq, previous=copy, issues=issues,
+                                  keys=keys)
             issues = check_linkedin(copy, brain=brain, seq=seq)
             if not any(i.severity == "block" for i in issues):
                 break
@@ -287,6 +293,7 @@ class Pipeline:
                 for lead in LeadStore(d).load()]
 
     def build_list(self, campaign: str, limit: int, scout: bool = False) -> ListReport:
+        from gtm.sequence import needs_email_copy
         """List Builder: search, suppress, dedupe, enrich (waterfall), verify. With `scout`, only search
         and score a sample (the segment check): no email is looked up, so it costs little."""
         activity.step("list_builder", "Checking the segment" if scout else "Building the lead list", campaign)
@@ -313,7 +320,8 @@ class Pipeline:
             # Score first when a company-data source fills the facts; otherwise score after verification.
             # The segment check always scores, facts or not: deciding is its whole point.
             prequalify=(lambda leads: self._prequalify(campaign, icp, brief, leads))
-            if scout or getattr(p, "companies", None) is not None else None)
+            if scout or getattr(p, "companies", None) is not None else None,
+            unverified_ok=not needs_email_copy(self.store.dir / "campaigns" / campaign))
         return builder.run(icp.search_filters, brief, limit, enrich=not scout)
 
     def _gate(self, leads: list[Lead], icp: CampaignICP, report: "QualifyReport | None") -> list[Lead]:
@@ -464,8 +472,10 @@ class Pipeline:
                 break
         return report
 
-    def launch(self, campaign: str, activate: bool = False) -> LaunchResult:
-        """Campaign Operator: create (paused), upload leads, and activate only if asked and safe."""
+    def launch(self, campaign: str, activate: bool = False, only: set[str] | None = None) -> LaunchResult:
+        """Campaign Operator: create (paused), upload leads, and activate only if asked and safe. With `only`,
+        upload just those addresses (an empty set creates the campaign for an outreach tree, which adds
+        each lead when it reaches its first email step)."""
         activity.step("operator", "Setting up the campaign in Instantly", campaign)
         self.store.require_approved("sequence", campaign, gate="G2")
         p = self._need_providers()
@@ -489,6 +499,8 @@ class Pipeline:
             raise LaunchError("Guardian blocked launch: " + "; ".join(decision.reasons))
 
         ready, problems = ready_leads(leads, seq)
+        if only is not None:
+            ready = [lead for lead in ready if lead.email.lower() in only]
         record = LaunchRecord(ls.dir)
         rec = record.load()
         created = False

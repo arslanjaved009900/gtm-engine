@@ -108,7 +108,14 @@ def results(client_dir: Path, *, days: int = 7, at: datetime | None = None) -> d
         "pipeline": {s: by_stage[s] for s in STAGES if by_stage[s]},
         "follow_ups_next_7d": len(due_soon), "open_questions": open_questions,
         "linkedin": linkedin,
+        "sequence": sequence_counts(client_dir, since, t),
     }
+
+
+def sequence_counts(client_dir: Path, since: datetime, until: datetime | None = None) -> dict:
+    """What the outreach trees did: visits, follows, likes, invites, messages, emails, people finished."""
+    from gtm.sequence import counts
+    return counts(client_dir, since, until)
 
 
 def linkedin_counts(client_dir: Path, since: datetime) -> dict:
@@ -151,6 +158,11 @@ def to_markdown(r: dict, tz: str = "UTC") -> str:
     if any(li.values()):
         lines += [f"LinkedIn: {li.get('invites', 0)} invitations sent, {li.get('accepted', 0)} accepted, "
                   f"{li.get('messages', 0)} messages, {li.get('replies', 0)} replies.", ""]
+    sq = r.get("sequence") or {}
+    if any(sq.get(k) for k in ("visits", "follows", "likes")):
+        lines += [f"Outreach steps: {sq.get('visits', 0)} profile visits, {sq.get('follows', 0)} follows, "
+                  f"{sq.get('likes', 0)} post likes, {sq.get('emails', 0)} emails; {sq.get('finished', 0)} people "
+                  f"finished their steps.", ""]
     if r["campaigns"]:
         lines += ["## By campaign", "", "| Campaign | Replies | Positive | Meetings | Drafts waiting |",
                   "|---|---|---|---|---|"]
