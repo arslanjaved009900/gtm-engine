@@ -97,13 +97,14 @@ class ListBuilder:
     def __init__(self, *, client: str, campaign: str, leads: LeadStore, source: PeopleSource,
                  enrichers: list[Enricher], verifier: Verifier, events: EventLog,
                  suppression: Suppression, known_keys: set[str], known_emails: set[str],
-                 max_per_company: int, companies=None, prequalify=None):
+                 max_per_company: int, companies=None, prequalify=None, unverified_ok: bool = False):
         self.client, self.campaign = client, campaign
         self.leads, self.source, self.enrichers, self.verifier = leads, source, enrichers, verifier
         self.events, self.suppression = events, suppression
         self.known_keys, self.known_emails = known_keys, known_emails
         self.max_per_company = max_per_company
         self.companies, self.prequalify = companies, prequalify
+        self.unverified_ok = unverified_ok           # LinkedIn-only: no email goes out, so no verifier is needed
 
     def _emit(self, type: str, **data) -> None:
         self.events.emit(type, client=self.client, campaign=self.campaign, actor="list_builder", data=data)
@@ -225,6 +226,11 @@ class ListBuilder:
         for i, lead in enumerate(todo):
             activity.progress(i)
             if lead.verification not in ("verified", "catch_all"):   # not already checked upstream
+                if self.verifier is None:                # no email checker: keep it for LinkedIn, or wait
+                    if self.unverified_ok:
+                        lead.move("verified")
+                        report.verified += 1
+                    continue
                 lead.verification = self.verifier.verify(lead.email)
             counts[lead.verification] = counts.get(lead.verification, 0) + 1
             if lead.verification == "verified" or (lead.verification == "catch_all" and allow_catch_all):

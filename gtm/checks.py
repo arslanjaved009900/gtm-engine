@@ -144,7 +144,9 @@ def check_linkedin(copy: LinkedInCopy, *, brain: BusinessBrain, seq: Sequence | 
     allowed = STANDARD_VARIABLES | {"sender_company"} | {v.name for v in pvars}
     examples = {v.name: v.example for v in pvars}
     fields = (("invite_note", copy.invite_note, LINKEDIN_NOTE_MAX), ("message_1", copy.message_1, LINKEDIN_MESSAGE_MAX),
-              ("message_2", copy.message_2, LINKEDIN_FOLLOWUP_MAX))
+              ("message_2", copy.message_2, LINKEDIN_FOLLOWUP_MAX),
+              *((f"message_{i}", text, LINKEDIN_FOLLOWUP_MAX)
+                for i, text in enumerate(getattr(copy, "extra_messages", None) or [], start=3)))
     if not copy.message_1.strip():
         issues.append(_issue("block", "linkedin-empty", "message_1 is empty.", "Write the first message."))
     for name, text, limit in fields:

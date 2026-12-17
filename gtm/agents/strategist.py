@@ -22,7 +22,19 @@ SOURCE_LIMITS = {
 def plan_campaigns(llm: LLM, settings: Settings, brain: BusinessBrain, general_icp: GeneralICP, *,
                    existing: list[dict], learnings: list[str], how_many: int, guidance: str = "",
                    lead_pools: list[dict] | None = None, lead_source: str = "",
-                   capacity: dict | None = None, linkedin: bool = False) -> CampaignPlan:
+                   capacity: dict | None = None, linkedin: bool = False, channels: list[str] | None = None,
+                   setup: str = "") -> CampaignPlan:
+    """`channels`: the channels the client can run (gtm/setup.py); plans use only these."""
+    channels = channels or (["email", "email+linkedin"] if linkedin else ["email"])
+    if channels == ["linkedin"]:
+        channel_text = ("Only LinkedIn is connected (no email account): set channels to 'linkedin' for every "
+                        "campaign. The emails are not written; the campaign runs on LinkedIn invites and messages.")
+    elif "linkedin" in channels:
+        channel_text = ("The client has a connected LinkedIn account and an email account. Choose 'email+linkedin' "
+                        "for a persona active on LinkedIn, 'linkedin' for one who lives on LinkedIn and rarely "
+                        "answers cold email, otherwise 'email'.")
+    else:
+        channel_text = "Only email is connected: set channels to 'email'."
     prompt = "\n\n".join([
         block("business_brain", brain),
         block("general_icp", general_icp),
@@ -32,9 +44,9 @@ def plan_campaigns(llm: LLM, settings: Settings, brain: BusinessBrain, general_i
         block("lead_source", SOURCE_LIMITS.get(lead_source, lead_source or "unknown")),
         block("sending_capacity", capacity or "Unknown: no Instantly inboxes read yet."),
         *([block("guidance_from_the_account_lead", guidance)] if guidance.strip() else []),
-        *([block("linkedin_accounts", "The client has a connected LinkedIn account. You may set channels to "
-                                      "'email+linkedin' for a campaign whose persona is active on LinkedIn; "
-                                      "otherwise keep 'email'.")] if linkedin else []),
+        *([block("linkedin_accounts", channel_text)] if "linkedin" in channels or "email+linkedin" in channels
+          else []),
+        block("channels_available", {"allowed": channels, "set_up": setup or "unknown", "note": channel_text}),
         f"Plan up to {how_many} new campaign(s), best first. Do not repeat or overlap an existing campaign.",
     ])
     return llm.structured(system=skill("campaign_strategist"), prompt=prompt,
