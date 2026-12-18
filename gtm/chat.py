@@ -50,7 +50,7 @@ MAX_OUTBOX = 400          # messages kept in the outbox
 MAX_PER_RUN = 10          # inbox messages handled per run; the rest wait for the next one
 TARGET_AGENTS = {"icp", "list_builder", "qualifier", "researcher"}   # their work follows the campaign target
 COPY_AGENTS = {"copywriter", "critic", "personalizer"}
-NAMES = {"strategist": "Strategist", "icp": "ICP Strategist", "reviewer": "Reviewer",
+NAMES = {"strategist": "Strategist", "intake": "Intake Analyst", "icp": "ICP Strategist", "reviewer": "Reviewer",
          "list_builder": "List Builder", "qualifier": "Qualifier", "copywriter": "Copywriter",
          "critic": "Copy Critic", "researcher": "Researcher", "personalizer": "Personalizer",
          "operator": "Operator", "guardian": "Guardian", "reply_handler": "Reply Handler",
@@ -113,11 +113,37 @@ def _mark(store, ids: list[str]) -> None:
     f.write_text(json.dumps([*_handled(store), *ids][-1000:]))
 
 
-def pending(store) -> list[dict]:
+def for_intake(m: dict) -> bool:
+    """A message addressed to the Intake Analyst (an @mention or a direct message). These are handled at the
+    start of every run, before the approval gate, since the business profile is what waits for approval."""
+    return m.get("kind") != "confirm" and (m.get("to") == "intake" or str(m.get("thread") or "") == "dm:intake")
+
+
+def pending(store, intake: bool | None = None) -> list[dict]:
+    """New inbox messages, oldest first. `intake`: True for only the Intake Analyst's, False for all others."""
     done = set(_handled(store))
     msgs = [m for m in _lines(store, INBOX) if m.get("id") and m["id"] not in done
-            and (m.get("kind") == "confirm" or str(m.get("text", "")).strip())]
+            and (m.get("kind") == "confirm" or str(m.get("text", "")).strip())
+            and (intake is None or for_intake(m) == intake)]
     return sorted(msgs, key=lambda m: str(m.get("at", "")))[:MAX_PER_RUN]
+
+
+CHAT_NOTES = "inputs/chat-notes.md"   # the engine's own file: the app overwrites inputs/notes.md
+MAX_NOTE = 4000                       # characters kept from one chat note
+
+
+def add_chat_notes(store, msgs: list[dict]) -> None:
+    """Append the people's messages to inputs/chat-notes.md, which the Intake Analyst reads with the other
+    inputs. Each note keeps when it was written and by whom."""
+    path = store.dir / CHAT_NOTES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = path.read_text(errors="replace") if path.exists() else "# Notes from the team chat\n"
+    entries = []
+    for m in msgs:
+        when = str(m.get("at") or now())
+        who = str(m.get("by") or "the team")
+        entries.append(f"## {when}: {who}\n\n{str(m.get('text', '')).strip()[:MAX_NOTE]}\n")
+    path.write_text(old.rstrip("\n") + "\n\n" + "\n".join(entries))
 
 
 class ChatDesk:
@@ -125,9 +151,10 @@ class ChatDesk:
 
     def __init__(self, ap: "Autopilot"):
         self.ap, self.store = ap, ap.store
+        self.keep: set[str] = set()       # messages left for the next run (the Intake Analyst retries them)
 
     def run(self) -> int:
-        msgs = pending(self.store)
+        msgs = pending(self.store, intake=False)    # the Intake Analyst's own run earlier (Autopilot.intake_chat)
         done = []
         for m in msgs:
             try:
@@ -141,7 +168,8 @@ class ChatDesk:
                 log.exception("Chat message %s failed", m.get("id"))
                 post(self.store, "autopilot", f"I could not act on that message ({type(exc).__name__}). "
                      "Try again, or say it another way.", to="you", reply_to=m["id"])
-            done.append(m["id"])
+            if m["id"] not in self.keep:
+                done.append(m["id"])
         if done:
             _mark(self.store, done)
             self.ap.report.actions.append(f"answered {len(done)} chat message(s)")
@@ -175,6 +203,9 @@ class ChatDesk:
         if dm and dm != "nova":
             m = {**m, "to": dm}                         # a direct message is for that agent alone
         r = self.route(m)
+        if r.agent == "intake":                      # routed to the Intake Analyst from the team channel
+            self.intake([{**m, "thread": thread}])
+            return
         agent = r.agent if r.agent != "team" else ("analyst" if r.intent == "question" else "strategist")
         reply = dict(reply_to=m["id"], to="you", campaign=r.campaign, thread=thread)
         if not dm or dm == "nova":
@@ -203,6 +234,68 @@ class ChatDesk:
             self.instruct(agent, r, m, reply)
         else:
             post(self.store, agent, "Hi! Tell me what you need, or ask me a question about my work.", **reply)
+
+    # ------------------------------------------------------------------ the Intake Analyst
+    def intake(self, msgs: list[dict]) -> int:
+        """Notes for the business profile. Each is added to inputs/chat-notes.md (once), then the Intake Analyst
+        writes one new version of the profile for all of them, left for a person to approve. When that cannot
+        happen now (no AI credit, a spending limit, an error), the messages stay for the next run."""
+        from gtm.autopilot import AI_ONLY_STEPS, OutOfBudget
+        from gtm.llm import is_out_of_credit
+        ap = self.ap
+        msgs = [m for m in msgs if m.get("id")]
+        if not msgs:
+            return 0
+        ids = [m["id"] for m in msgs]
+        noted = set(_handled(self.store))
+        new = [m for m in msgs if f"{m['id']}:noted" not in noted]
+        if new:
+            add_chat_notes(self.store, new)
+            _mark(self.store, [f"{m['id']}:noted" for m in new])
+        if ap.no_ai:
+            ap._ai_wait("", AI_ONLY_STEPS["intake_chat"])
+            self.keep.update(ids)
+            return 0
+        try:
+            ap._check_budget()
+            version = ap.pipe.intake()
+        except OutOfBudget as exc:
+            self.keep.update(ids)
+            ap.report.waiting.append(f"the next run to rewrite the business profile from the chat ({exc})")
+            self._intake_reply(msgs, f"Your note is saved, but I can't rewrite the business profile right now: "
+                               f"{exc}. I'll do it on a later run.")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - the note is kept and tried again on the next run
+            self.keep.update(ids)
+            if is_out_of_credit(exc) or "credit balance is too low" in str(exc):
+                raise                                  # the run's out-of-credit handling takes it from here
+            log.exception("Intake Analyst could not rewrite the business profile from the chat")
+            ap.report.errors.append(f"intake_chat: {type(exc).__name__}: {exc}")
+            self._intake_reply(msgs, "Sorry, I couldn't rewrite the business profile this time. Your note is "
+                               "saved, and I'll try again on the next run.")
+            return 0
+        try:
+            from gtm.jobs import write_review
+            write_review(self.store, "brain")          # the readable vN.md beside vN.json, as the intake job does
+        except Exception:  # noqa: BLE001 - the profile itself is saved
+            log.exception("Could not write the readable business profile")
+        _mark(self.store, ids)
+        self._intake_reply(msgs, f"I've written version {version} of your business profile with your "
+                           f"note{'s' if len(msgs) > 1 else ''}. Review and approve it in Knowledge base → "
+                           "Business profile.", dedupe=False)
+        ap.report.actions.append(f"wrote business profile version {version} from {len(msgs)} chat note(s)")
+        return len(msgs)
+
+    def _intake_reply(self, msgs: list[dict], text: str, dedupe: bool = True) -> None:
+        """One reply from the Intake Analyst per conversation, to its newest message."""
+        last: dict[str, dict] = {}
+        for m in msgs:
+            last[str(m.get("thread") or "team")] = m
+        recent = outbox(self.store)[-40:] if dedupe else []
+        for thread, m in last.items():
+            if any(o.get("from") == "intake" and o.get("text") == text and o.get("thread") == thread for o in recent):
+                continue                               # said already: a retry each run must not repeat it
+            post(self.store, "intake", text, to="you", reply_to=m["id"], thread=thread)
 
     # ------------------------------------------------------------------ instructions
     def instruct(self, agent: str, r: ChatRoute, m: dict, reply: dict) -> None:

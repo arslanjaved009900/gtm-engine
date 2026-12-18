@@ -446,7 +446,7 @@ class Challenger(BaseModel):
 
 # --------------------------------------------------------------------------- team chat
 
-ChatAgent = Literal["strategist", "icp", "reviewer", "list_builder", "qualifier", "copywriter", "critic",
+ChatAgent = Literal["strategist", "intake", "icp", "reviewer", "list_builder", "qualifier", "copywriter", "critic",
                     "researcher", "personalizer", "operator", "guardian", "reply_handler", "analyst", "team"]
 
 
