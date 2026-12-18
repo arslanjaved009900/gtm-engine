@@ -32,7 +32,8 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
 
 from gtm.agents.base import block, skill
 from gtm.leads import LeadStore, jsonl_lines, now
@@ -113,18 +114,30 @@ def _mark(store, ids: list[str]) -> None:
     f.write_text(json.dumps([*_handled(store), *ids][-1000:]))
 
 
-def for_intake(m: dict) -> bool:
-    """A message addressed to the Intake Analyst (an @mention or a direct message). These are handled at the
-    start of every run, before the approval gate, since the business profile is what waits for approval."""
-    return m.get("kind") != "confirm" and (m.get("to") == "intake" or str(m.get("thread") or "") == "dm:intake")
+def for_agent(m: dict, agent: str) -> bool:
+    """A message addressed to one agent: an @mention of it, or a direct message to it."""
+    return m.get("kind") != "confirm" and (m.get("to") == agent or str(m.get("thread") or "") == f"dm:{agent}")
 
 
-def pending(store, intake: bool | None = None) -> list[dict]:
-    """New inbox messages, oldest first. `intake`: True for only the Intake Analyst's, False for all others."""
+def for_early(m: dict, store, icp_open: bool | None = None) -> bool:
+    """A message handled at the start of every run, before the approval gate (Autopilot.intake_chat and icp_chat):
+    any for the Intake Analyst, and those for the ICP Strategist while the general ideal customer is not approved
+    (after that, the ICP Strategist's messages are about campaign targets and go the usual way)."""
+    if for_agent(m, "intake"):
+        return True
+    if icp_open is None:
+        icp_open = not store.is_approved("general_icp")
+    return icp_open and for_agent(m, "icp")
+
+
+def pending(store, early: bool | None = None) -> list[dict]:
+    """New inbox messages, oldest first. `early`: True for only those handled before the approval gate
+    (for_early), False for all the others."""
     done = set(_handled(store))
+    icp_open = not store.is_approved("general_icp")
     msgs = [m for m in _lines(store, INBOX) if m.get("id") and m["id"] not in done
             and (m.get("kind") == "confirm" or str(m.get("text", "")).strip())
-            and (intake is None or for_intake(m) == intake)]
+            and (early is None or for_early(m, store, icp_open) == early)]
     return sorted(msgs, key=lambda m: str(m.get("at", "")))[:MAX_PER_RUN]
 
 
@@ -146,6 +159,30 @@ def add_chat_notes(store, msgs: list[dict]) -> None:
     path.write_text(old.rstrip("\n") + "\n\n" + "\n".join(entries))
 
 
+
+@dataclass(frozen=True)
+class DocAgent:
+    """An agent that writes one of the client's documents from the team chat's notes, before the approval gate."""
+    doc: str                                  # the document it saves (store.save)
+    method: str                               # the Pipeline method that writes it and returns the version
+    step: str                                 # the Autopilot step (a key of AI_ONLY_STEPS)
+    label: str                                # the document in words
+    done: Callable[[int, int], str]           # the reply, from the version and the number of notes
+    needs: tuple[str, str] | None = None      # (document that must be approved first, the reply until it is)
+
+
+DOC_AGENTS = {
+    "intake": DocAgent("brain", "intake", "intake_chat", "business profile",
+                       lambda v, n: f"I've written version {v} of your business profile with your "
+                                    f"note{'s' if n > 1 else ''}. Review and approve it in Knowledge base → "
+                                    "Business profile."),
+    "icp": DocAgent("general_icp", "general_icp", "icp_chat", "ideal customer",
+                    lambda v, n: f"I've written version {v} of your ideal customer. Review and approve it in "
+                                 "Knowledge base → Business profile.",
+                    needs=("brain", "I'll write the ideal customer as soon as the business profile is approved. "
+                                    "Approve it in Knowledge base → Business profile.")),
+}
+
 class ChatDesk:
     """Reads new team messages at the start of a run and acts on them through the autopilot."""
 
@@ -154,7 +191,7 @@ class ChatDesk:
         self.keep: set[str] = set()       # messages left for the next run (the Intake Analyst retries them)
 
     def run(self) -> int:
-        msgs = pending(self.store, intake=False)    # the Intake Analyst's own run earlier (Autopilot.intake_chat)
+        msgs = pending(self.store, early=False)     # the rest ran before the gate (Autopilot.intake_chat, icp_chat)
         done = []
         for m in msgs:
             try:
@@ -204,7 +241,7 @@ class ChatDesk:
             m = {**m, "to": dm}                         # a direct message is for that agent alone
         r = self.route(m)
         if r.agent == "intake":                      # routed to the Intake Analyst from the team channel
-            self.intake([{**m, "thread": thread}])
+            self.doc_notes("intake", [{**m, "thread": thread}])
             return
         agent = r.agent if r.agent != "team" else ("analyst" if r.intent == "question" else "strategist")
         reply = dict(reply_to=m["id"], to="you", campaign=r.campaign, thread=thread)
@@ -235,67 +272,70 @@ class ChatDesk:
         else:
             post(self.store, agent, "Hi! Tell me what you need, or ask me a question about my work.", **reply)
 
-    # ------------------------------------------------------------------ the Intake Analyst
-    def intake(self, msgs: list[dict]) -> int:
-        """Notes for the business profile. Each is added to inputs/chat-notes.md (once), then the Intake Analyst
-        writes one new version of the profile for all of them, left for a person to approve. When that cannot
-        happen now (no AI credit, a spending limit, an error), the messages stay for the next run."""
+    # ------------------------------------------------------------------ notes for a document (profile, ICP)
+    def doc_notes(self, agent: str, msgs: list[dict]) -> int:
+        """Notes for the document an agent writes (DOC_AGENTS): each is added to inputs/chat-notes.md (once), then
+        the agent writes one new version for all of them, left for a person to approve. When that cannot happen
+        now (the document it builds on is not approved, no AI credit, a spending limit, an error), the messages
+        stay for the next run."""
         from gtm.autopilot import AI_ONLY_STEPS, OutOfBudget
         from gtm.llm import is_out_of_credit
-        ap = self.ap
+        spec, ap = DOC_AGENTS[agent], self.ap
         msgs = [m for m in msgs if m.get("id")]
         if not msgs:
             return 0
         ids = [m["id"] for m in msgs]
+        if spec.needs and not self.store.is_approved(spec.needs[0]):
+            self.keep.update(ids)
+            self._doc_reply(agent, msgs, spec.needs[1])
+            return 0
         noted = set(_handled(self.store))
         new = [m for m in msgs if f"{m['id']}:noted" not in noted]
         if new:
             add_chat_notes(self.store, new)
             _mark(self.store, [f"{m['id']}:noted" for m in new])
         if ap.no_ai:
-            ap._ai_wait("", AI_ONLY_STEPS["intake_chat"])
+            ap._ai_wait("", AI_ONLY_STEPS[spec.step])
             self.keep.update(ids)
             return 0
         try:
             ap._check_budget()
-            version = ap.pipe.intake()
+            version = getattr(ap.pipe, spec.method)()
         except OutOfBudget as exc:
             self.keep.update(ids)
-            ap.report.waiting.append(f"the next run to rewrite the business profile from the chat ({exc})")
-            self._intake_reply(msgs, f"Your note is saved, but I can't rewrite the business profile right now: "
-                               f"{exc}. I'll do it on a later run.")
+            ap.report.waiting.append(f"the next run for {AI_ONLY_STEPS[spec.step]} ({exc})")
+            self._doc_reply(agent, msgs, f"Your note is saved, but I can't write the {spec.label} right now: "
+                            f"{exc}. I'll do it on a later run.")
             return 0
         except Exception as exc:  # noqa: BLE001 - the note is kept and tried again on the next run
             self.keep.update(ids)
             if is_out_of_credit(exc) or "credit balance is too low" in str(exc):
                 raise                                  # the run's out-of-credit handling takes it from here
-            log.exception("Intake Analyst could not rewrite the business profile from the chat")
-            ap.report.errors.append(f"intake_chat: {type(exc).__name__}: {exc}")
-            self._intake_reply(msgs, "Sorry, I couldn't rewrite the business profile this time. Your note is "
-                               "saved, and I'll try again on the next run.")
+            log.exception("%s could not write the %s from the chat", NAMES[agent], spec.label)
+            ap.report.errors.append(f"{spec.step}: {type(exc).__name__}: {exc}")
+            self._doc_reply(agent, msgs, f"Sorry, I couldn't write the {spec.label} this time. Your note is "
+                            "saved, and I'll try again on the next run.")
             return 0
         try:
             from gtm.jobs import write_review
-            write_review(self.store, "brain")          # the readable vN.md beside vN.json, as the intake job does
-        except Exception:  # noqa: BLE001 - the profile itself is saved
-            log.exception("Could not write the readable business profile")
+            write_review(self.store, spec.doc)         # the readable vN.md beside vN.json, as the job does
+        except Exception:  # noqa: BLE001 - the document itself is saved
+            log.exception("Could not write the readable %s", spec.label)
         _mark(self.store, ids)
-        self._intake_reply(msgs, f"I've written version {version} of your business profile with your "
-                           f"note{'s' if len(msgs) > 1 else ''}. Review and approve it in Knowledge base → "
-                           "Business profile.", dedupe=False)
-        ap.report.actions.append(f"wrote business profile version {version} from {len(msgs)} chat note(s)")
+        self._doc_reply(agent, msgs, spec.done(version, len(msgs)), dedupe=False)
+        ap.report.actions.append(f"wrote {spec.label} version {version} from {len(msgs)} chat note(s)")
         return len(msgs)
 
-    def _intake_reply(self, msgs: list[dict], text: str, dedupe: bool = True) -> None:
-        """One reply from the Intake Analyst per conversation, to its newest message."""
+    def _doc_reply(self, agent: str, msgs: list[dict], text: str, dedupe: bool = True) -> None:
+        """One reply from the agent per conversation, to its newest message."""
         last: dict[str, dict] = {}
         for m in msgs:
             last[str(m.get("thread") or "team")] = m
         recent = outbox(self.store)[-40:] if dedupe else []
         for thread, m in last.items():
-            if any(o.get("from") == "intake" and o.get("text") == text and o.get("thread") == thread for o in recent):
+            if any(o.get("from") == agent and o.get("text") == text and o.get("thread") == thread for o in recent):
                 continue                               # said already: a retry each run must not repeat it
-            post(self.store, "intake", text, to="you", reply_to=m["id"], thread=thread)
+            post(self.store, agent, text, to="you", reply_to=m["id"], thread=thread)
 
     # ------------------------------------------------------------------ instructions
     def instruct(self, agent: str, r: ChatRoute, m: dict, reply: dict) -> None:

@@ -133,7 +133,7 @@ def test_no_ai_budget_keeps_the_message(store, settings, brain):
     Autopilot(make_pipe(store, settings, llm), cfg(enabled=False), credit_usd_left=0).run()
     assert llm.calls == [] and store.versions("brain") == []
     assert [m["id"] for m in pending(store)] == ["u1"]
-    assert "can't rewrite the business profile right now" in outbox(store)[-1]["text"]
+    assert "can't write the business profile right now" in outbox(store)[-1]["text"]
     assert "we sell to hospitals too" in (store.dir / CHAT_NOTES).read_text()
 
 
@@ -158,3 +158,71 @@ def test_team_channel_message_routed_to_intake(store, settings, brain, general_i
     assert store.versions("brain") == [1, 2] and not store.is_approved("brain")
     assert outbox(store)[-1]["from"] == "intake" and outbox(store)[-1]["thread"] == "team"
     assert pending(store) == []
+
+
+# --------------------------------------------------------------------------- @ICP Strategist before the ideal customer
+ICP_WAIT = ("I'll write the ideal customer as soon as the business profile is approved. Approve it in "
+            "Knowledge base → Business profile.")
+
+
+def test_icp_waits_for_the_business_profile(store, settings, brain):
+    store.save("brain", brain)                          # not approved
+    llm = FakeLLM({})
+    say(store, {"id": "u1", "text": "@ICP Strategist focus on hospitals", "to": "icp"})
+    for enabled in (False, True):                       # two runs: one reply only
+        Autopilot(make_pipe(store, settings, llm), cfg(enabled=enabled)).run()
+    assert llm.calls == [] and store.versions("general_icp") == []
+    assert [m["id"] for m in pending(store)] == ["u1"]
+    assert [m["text"] for m in outbox(store) if m["from"] == "icp"] == [ICP_WAIT]
+    assert not (store.dir / CHAT_NOTES).exists()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_icp_message_writes_the_ideal_customer_before_approval(store, settings, brain, general_icp, enabled):
+    store.save("brain", brain)
+    store.approve("brain", by="lead")
+    llm = FakeLLM({"GeneralICP": [general_icp]})
+    say(store, {"id": "u1", "text": "Focus on hospitals with 500+ beds", "to": "icp"},
+        {"id": "u2", "text": "Skip the public sector", "to": "icp"})
+    r = Autopilot(make_pipe(store, settings, llm), cfg(enabled=enabled)).run()
+    assert [n for n, _ in llm.calls] == ["GeneralICP"]                          # once for both notes
+    assert store.versions("general_icp") == [1] and not store.is_approved("general_icp")
+    assert (store.dir / "general_icp" / "v1.md").exists()
+    prompt = llm.calls[0][1]
+    assert "<team_notes>" in prompt and "500+ beds" in prompt and "Skip the public sector" in prompt
+    reply = outbox(store)[-1]
+    assert (reply["from"], reply["reply_to"]) == ("icp", "u2")
+    assert reply["text"] == ("I've written version 1 of your ideal customer. Review and approve it in Knowledge "
+                             "base → Business profile.")
+    assert pending(store) == [] and "approve the business profile" in r.note()
+
+
+def test_icp_messages_go_the_usual_way_once_the_ideal_customer_is_approved(store, settings, brain, general_icp):
+    for doc, model in (("brain", brain), ("general_icp", general_icp)):
+        store.save(doc, model)
+        store.approve(doc, by="lead")
+    say(store, {"id": "u1", "text": "target smaller companies", "to": "icp"})
+    assert pending(store, early=True) == [] and [m["id"] for m in pending(store, early=False)] == ["u1"]
+    llm = FakeLLM({"ChatRoute": [route("icp", "instruction")]})
+    ap = Autopilot(make_pipe(store, settings, llm), cfg())
+    ap.icp_chat()
+    assert llm.calls == []                                                     # not the early path
+    ChatDesk(ap).run()
+    assert [n for n, _ in llm.calls] == ["ChatRoute"] and store.versions("general_icp") == [1]
+    assert outbox(store)[-1]["text"].startswith("Which campaign is this for?")
+
+
+def test_icp_note_waits_for_budget_and_ai_credit(store, settings, brain, general_icp):
+    store.save("brain", brain)
+    store.approve("brain", by="lead")
+    llm = FakeLLM({"GeneralICP": [general_icp]})
+    say(store, {"id": "u1", "text": "Focus on hospitals", "thread": "dm:icp"})
+    Autopilot(make_pipe(store, settings, llm), cfg(enabled=False), credit_usd_left=0).run()
+    assert llm.calls == [] and [m["id"] for m in pending(store)] == ["u1"]
+    assert "can't write the ideal customer right now" in outbox(store)[-1]["text"]
+    ap = Autopilot(make_pipe(store, settings, llm), cfg(enabled=False))
+    ap.no_ai = "out of credit"
+    ap.icp_chat()
+    assert llm.calls == [] and [m["id"] for m in pending(store)] == ["u1"]
+    assert "writing the ideal customer from the team chat" in ap.ai_waiting[""]
+    assert (store.dir / CHAT_NOTES).read_text().count("Focus on hospitals") == 1
