@@ -17,6 +17,7 @@ from collections import Counter
 from typing import Protocol, TypeVar
 
 import anthropic
+import pydantic
 from pydantic import BaseModel
 
 from gtm import activity
@@ -146,24 +147,40 @@ class ClaudeLLM:
         model, routed_effort = self.route(task, effort)
         try:
             with activity.waiting("Claude", task):
+                response = self._parse(system, prompt, schema, routed_effort, model,
+                                       lean=self.settings.lean_tasks.get(task))
+            return self._finish_structured(response, schema, model)
+        except anthropic.BadRequestError as exc:
+            lean = self.settings.lean_tasks.get(task)
+            if not lean or is_out_of_credit(exc):
+                return self._escalate(exc, task, system, prompt, schema, effort, model)
+            # The lean settings were refused: the same (cheap) model with its usual settings, not the default.
+            log.warning("%s lean request refused on %s (%s); retrying with thinking", task, model, exc)
+            with activity.waiting("Claude", task):
                 response = self._parse(system, prompt, schema, routed_effort, model)
             return self._finish_structured(response, schema, model)
-        except (LLMError, anthropic.BadRequestError) as exc:
-            if model == self.settings.model or is_out_of_credit(exc):
-                raise
-            # The cheaper model could not do it: escalate once to the default model.
-            log.warning("%s on %s failed (%s); retrying on %s", task, model, exc, self.settings.model)
-            with activity.waiting("Claude", task):
-                response = self._parse(system, prompt, schema, effort, self.settings.model)
-            return self._finish_structured(response, schema, self.settings.model)
+        except (LLMError, pydantic.ValidationError) as exc:
+            # A ValidationError here is an answer cut off mid-way (it hit the output limit).
+            return self._escalate(exc, task, system, prompt, schema, effort, model)
 
-    def _parse(self, system, prompt, schema, effort, model=None):
+    def _escalate(self, exc, task, system, prompt, schema, effort, model):
+        """The cheaper model (or the lean settings) could not do it: once more on the default model, with
+        thinking and the full output limit. A failure on the default model itself is raised."""
+        if (model == self.settings.model and task not in self.settings.lean_tasks) or is_out_of_credit(exc):
+            raise exc
+        log.warning("%s on %s failed (%s); retrying on %s", task, model, exc, self.settings.model)
+        with activity.waiting("Claude", task):
+            response = self._parse(system, prompt, schema, effort, self.settings.model)
+        return self._finish_structured(response, schema, self.settings.model)
+
+    def _parse(self, system, prompt, schema, effort, model=None, lean: int | None = None):
+        """`lean`: a sorting task's output limit; it then runs without extended thinking."""
         model = model or self.settings.model
         return self.client.beta.messages.parse(
             model=model,
-            max_tokens=self.settings.max_tokens,
+            max_tokens=lean or self.settings.max_tokens,
             system=self._system(system),
-            thinking={"type": "adaptive"},
+            thinking={"type": "disabled"} if lean else {"type": "adaptive"},
             output_config={"effort": effort},
             output_format=schema,
             messages=[{"role": "user", "content": prompt}],

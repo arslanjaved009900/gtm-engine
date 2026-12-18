@@ -260,3 +260,22 @@ def test_out_of_claude_credit_stops_cleanly(client, settings):
             raise RuntimeError("400 Your credit balance is too low to access the Anthropic API.")
     r = Autopilot(make_pipe(client, settings, Broke()), cfg()).run()
     assert r.errors == [] and "out of credit" in r.note()
+
+
+def test_an_out_of_office_auto_reply_is_handled_without_the_model(client, settings, campaign_icp):
+    _live(client, settings, campaign_icp)
+    away = {**reply(1, "I'm out of the office until January 5 with limited access to email."),
+            "subject": "Automatic reply: month-end close"}
+    sender = ReplySender(replies=[away, reply(2, "Sure, how does it work?", "kim@initech.com")])
+    llm = FakeLLM({"ReplyDecisions": [ReplyDecisions(decisions=[ReplyDecision(
+        reply_id="r2", category="question", summary="how", answer="Happy to explain.\n\nDana", needs_human=False,
+        follow_up_days=0, referred_contact="", offered_slot_ids=[], book_slot_id="", unanswered_question="")])]})
+    ap = Autopilot(make_pipe(client, settings, llm, sender=sender), cfg(reply_mode="send"))
+    ap.replies()
+
+    rows = {r["reply_id"]: r for r in (json.loads(x) for x in
+            (client.dir / "campaigns" / SLUG / "replies.jsonl").read_text().splitlines())}
+    assert rows["r1"]["category"] == "out_of_office" and rows["r2"]["category"] == "question"
+    (_, prompt), = [(n, p) for n, p in llm.calls]                              # one model call, for r2 only
+    assert "out of the office" not in str(prompt)
+    assert [s["reply_to_id"] for s in sender.sent] == ["r2"]                   # no answer to the auto-reply
