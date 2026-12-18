@@ -39,6 +39,10 @@ from gtm.store import ClientStore
 
 log = logging.getLogger(__name__)
 
+# Files the app writes under knowledge/ that the Intake Analyst also reads: (file, document name in the prompt).
+INTAKE_KNOWLEDGE = (("company.md", "company_knowledge.md"), ("website-summary.md", "website_summary.md"))
+MAX_KNOWLEDGE_CHARS = 20_000      # per file, so a huge sheet cannot crowd out the rest of the prompt
+
 
 def with_feedback(brief: CampaignBrief, feedback: str) -> CampaignBrief:
     """Pass a reviewer's reasons to the next version through the brief's notes (not saved)."""
@@ -108,14 +112,38 @@ class Pipeline:
             (self.store.dir / "inputs").mkdir(parents=True, exist_ok=True)
             (self.store.dir / "inputs" / "_website_research.md").write_text(notes)
         documents = [(n, t) for n, t in self.store.read_inputs() if n != "_website_research.md"]
+        documents += self.knowledge_documents()
         brain = build_brain(self.llm, self.settings, intake, documents, notes)
         return self.store.save("brain", brain)
+
+    def knowledge_documents(self) -> list[tuple[str, str]]:
+        """The app's Company knowledge sheet and the website summary from a claimed website trial
+        (knowledge/), for the Intake Analyst: each when present and not empty, cut to a size the prompt can hold."""
+        out = []
+        for filename, name in INTAKE_KNOWLEDGE:
+            path = self.store.dir / "knowledge" / filename
+            try:
+                text = path.read_text(errors="replace").strip() if path.is_file() else ""
+            except OSError:
+                text = ""
+            if text:
+                out.append((name, text[:MAX_KNOWLEDGE_CHARS]))
+        return out
 
     def general_icp(self) -> int:
         self.store.require_approved("brain", gate="G1")
         brain = self.store.load("brain", BusinessBrain)
-        icp = build_general_icp(self.llm, self.settings, brain, self.store.read_intake())
+        icp = build_general_icp(self.llm, self.settings, brain, self.store.read_intake(), self.chat_notes())
         return self.store.save("general_icp", icp)
+
+    def chat_notes(self) -> str:
+        """What the team told the agents in the chat (inputs/chat-notes.md), newest kept when it is long."""
+        path = self.store.dir / "inputs" / "chat-notes.md"
+        try:
+            text = path.read_text(errors="replace").strip() if path.is_file() else ""
+        except OSError:
+            return ""
+        return text[-MAX_KNOWLEDGE_CHARS:]
 
     def campaign_icp(self, campaign: str, feedback: str = "") -> int:
         activity.step("icp", "Writing the campaign target", campaign)

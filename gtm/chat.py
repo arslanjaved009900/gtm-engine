@@ -32,7 +32,8 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
 
 from gtm.agents.base import block, skill
 from gtm.leads import LeadStore, jsonl_lines, now
@@ -50,7 +51,7 @@ MAX_OUTBOX = 400          # messages kept in the outbox
 MAX_PER_RUN = 10          # inbox messages handled per run; the rest wait for the next one
 TARGET_AGENTS = {"icp", "list_builder", "qualifier", "researcher"}   # their work follows the campaign target
 COPY_AGENTS = {"copywriter", "critic", "personalizer"}
-NAMES = {"strategist": "Strategist", "icp": "ICP Strategist", "reviewer": "Reviewer",
+NAMES = {"strategist": "Strategist", "intake": "Intake Analyst", "icp": "ICP Strategist", "reviewer": "Reviewer",
          "list_builder": "List Builder", "qualifier": "Qualifier", "copywriter": "Copywriter",
          "critic": "Copy Critic", "researcher": "Researcher", "personalizer": "Personalizer",
          "operator": "Operator", "guardian": "Guardian", "reply_handler": "Reply Handler",
@@ -113,21 +114,84 @@ def _mark(store, ids: list[str]) -> None:
     f.write_text(json.dumps([*_handled(store), *ids][-1000:]))
 
 
-def pending(store) -> list[dict]:
+def for_agent(m: dict, agent: str) -> bool:
+    """A message addressed to one agent: an @mention of it, or a direct message to it."""
+    return m.get("kind") != "confirm" and (m.get("to") == agent or str(m.get("thread") or "") == f"dm:{agent}")
+
+
+def for_early(m: dict, store, icp_open: bool | None = None) -> bool:
+    """A message handled at the start of every run, before the approval gate (Autopilot.intake_chat and icp_chat):
+    any for the Intake Analyst, and those for the ICP Strategist while the general ideal customer is not approved
+    (after that, the ICP Strategist's messages are about campaign targets and go the usual way)."""
+    if for_agent(m, "intake"):
+        return True
+    if icp_open is None:
+        icp_open = not store.is_approved("general_icp")
+    return icp_open and for_agent(m, "icp")
+
+
+def pending(store, early: bool | None = None) -> list[dict]:
+    """New inbox messages, oldest first. `early`: True for only those handled before the approval gate
+    (for_early), False for all the others."""
     done = set(_handled(store))
+    icp_open = not store.is_approved("general_icp")
     msgs = [m for m in _lines(store, INBOX) if m.get("id") and m["id"] not in done
-            and (m.get("kind") == "confirm" or str(m.get("text", "")).strip())]
+            and (m.get("kind") == "confirm" or str(m.get("text", "")).strip())
+            and (early is None or for_early(m, store, icp_open) == early)]
     return sorted(msgs, key=lambda m: str(m.get("at", "")))[:MAX_PER_RUN]
 
+
+CHAT_NOTES = "inputs/chat-notes.md"   # the engine's own file: the app overwrites inputs/notes.md
+MAX_NOTE = 4000                       # characters kept from one chat note
+
+
+def add_chat_notes(store, msgs: list[dict]) -> None:
+    """Append the people's messages to inputs/chat-notes.md, which the Intake Analyst reads with the other
+    inputs. Each note keeps when it was written and by whom."""
+    path = store.dir / CHAT_NOTES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = path.read_text(errors="replace") if path.exists() else "# Notes from the team chat\n"
+    entries = []
+    for m in msgs:
+        when = str(m.get("at") or now())
+        who = str(m.get("by") or "the team")
+        entries.append(f"## {when}: {who}\n\n{str(m.get('text', '')).strip()[:MAX_NOTE]}\n")
+    path.write_text(old.rstrip("\n") + "\n\n" + "\n".join(entries))
+
+
+
+@dataclass(frozen=True)
+class DocAgent:
+    """An agent that writes one of the client's documents from the team chat's notes, before the approval gate."""
+    doc: str                                  # the document it saves (store.save)
+    method: str                               # the Pipeline method that writes it and returns the version
+    step: str                                 # the Autopilot step (a key of AI_ONLY_STEPS)
+    label: str                                # the document in words
+    done: Callable[[int, int], str]           # the reply, from the version and the number of notes
+    needs: tuple[str, str] | None = None      # (document that must be approved first, the reply until it is)
+
+
+DOC_AGENTS = {
+    "intake": DocAgent("brain", "intake", "intake_chat", "business profile",
+                       lambda v, n: f"I've written version {v} of your business profile with your "
+                                    f"note{'s' if n > 1 else ''}. Review and approve it in Knowledge base → "
+                                    "Business profile."),
+    "icp": DocAgent("general_icp", "general_icp", "icp_chat", "ideal customer",
+                    lambda v, n: f"I've written version {v} of your ideal customer. Review and approve it in "
+                                 "Knowledge base → Business profile.",
+                    needs=("brain", "I'll write the ideal customer as soon as the business profile is approved. "
+                                    "Approve it in Knowledge base → Business profile.")),
+}
 
 class ChatDesk:
     """Reads new team messages at the start of a run and acts on them through the autopilot."""
 
     def __init__(self, ap: "Autopilot"):
         self.ap, self.store = ap, ap.store
+        self.keep: set[str] = set()       # messages left for the next run (the Intake Analyst retries them)
 
     def run(self) -> int:
-        msgs = pending(self.store)
+        msgs = pending(self.store, early=False)     # the rest ran before the gate (Autopilot.intake_chat, icp_chat)
         done = []
         for m in msgs:
             try:
@@ -141,7 +205,8 @@ class ChatDesk:
                 log.exception("Chat message %s failed", m.get("id"))
                 post(self.store, "autopilot", f"I could not act on that message ({type(exc).__name__}). "
                      "Try again, or say it another way.", to="you", reply_to=m["id"])
-            done.append(m["id"])
+            if m["id"] not in self.keep:
+                done.append(m["id"])
         if done:
             _mark(self.store, done)
             self.ap.report.actions.append(f"answered {len(done)} chat message(s)")
@@ -175,6 +240,9 @@ class ChatDesk:
         if dm and dm != "nova":
             m = {**m, "to": dm}                         # a direct message is for that agent alone
         r = self.route(m)
+        if r.agent == "intake":                      # routed to the Intake Analyst from the team channel
+            self.doc_notes("intake", [{**m, "thread": thread}])
+            return
         agent = r.agent if r.agent != "team" else ("analyst" if r.intent == "question" else "strategist")
         reply = dict(reply_to=m["id"], to="you", campaign=r.campaign, thread=thread)
         if not dm or dm == "nova":
@@ -203,6 +271,71 @@ class ChatDesk:
             self.instruct(agent, r, m, reply)
         else:
             post(self.store, agent, "Hi! Tell me what you need, or ask me a question about my work.", **reply)
+
+    # ------------------------------------------------------------------ notes for a document (profile, ICP)
+    def doc_notes(self, agent: str, msgs: list[dict]) -> int:
+        """Notes for the document an agent writes (DOC_AGENTS): each is added to inputs/chat-notes.md (once), then
+        the agent writes one new version for all of them, left for a person to approve. When that cannot happen
+        now (the document it builds on is not approved, no AI credit, a spending limit, an error), the messages
+        stay for the next run."""
+        from gtm.autopilot import AI_ONLY_STEPS, OutOfBudget
+        from gtm.llm import is_out_of_credit
+        spec, ap = DOC_AGENTS[agent], self.ap
+        msgs = [m for m in msgs if m.get("id")]
+        if not msgs:
+            return 0
+        ids = [m["id"] for m in msgs]
+        if spec.needs and not self.store.is_approved(spec.needs[0]):
+            self.keep.update(ids)
+            self._doc_reply(agent, msgs, spec.needs[1])
+            return 0
+        noted = set(_handled(self.store))
+        new = [m for m in msgs if f"{m['id']}:noted" not in noted]
+        if new:
+            add_chat_notes(self.store, new)
+            _mark(self.store, [f"{m['id']}:noted" for m in new])
+        if ap.no_ai:
+            ap._ai_wait("", AI_ONLY_STEPS[spec.step])
+            self.keep.update(ids)
+            return 0
+        try:
+            ap._check_budget()
+            version = getattr(ap.pipe, spec.method)()
+        except OutOfBudget as exc:
+            self.keep.update(ids)
+            ap.report.waiting.append(f"the next run for {AI_ONLY_STEPS[spec.step]} ({exc})")
+            self._doc_reply(agent, msgs, f"Your note is saved, but I can't write the {spec.label} right now: "
+                            f"{exc}. I'll do it on a later run.")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - the note is kept and tried again on the next run
+            self.keep.update(ids)
+            if is_out_of_credit(exc) or "credit balance is too low" in str(exc):
+                raise                                  # the run's out-of-credit handling takes it from here
+            log.exception("%s could not write the %s from the chat", NAMES[agent], spec.label)
+            ap.report.errors.append(f"{spec.step}: {type(exc).__name__}: {exc}")
+            self._doc_reply(agent, msgs, f"Sorry, I couldn't write the {spec.label} this time. Your note is "
+                            "saved, and I'll try again on the next run.")
+            return 0
+        try:
+            from gtm.jobs import write_review
+            write_review(self.store, spec.doc)         # the readable vN.md beside vN.json, as the job does
+        except Exception:  # noqa: BLE001 - the document itself is saved
+            log.exception("Could not write the readable %s", spec.label)
+        _mark(self.store, ids)
+        self._doc_reply(agent, msgs, spec.done(version, len(msgs)), dedupe=False)
+        ap.report.actions.append(f"wrote {spec.label} version {version} from {len(msgs)} chat note(s)")
+        return len(msgs)
+
+    def _doc_reply(self, agent: str, msgs: list[dict], text: str, dedupe: bool = True) -> None:
+        """One reply from the agent per conversation, to its newest message."""
+        last: dict[str, dict] = {}
+        for m in msgs:
+            last[str(m.get("thread") or "team")] = m
+        recent = outbox(self.store)[-40:] if dedupe else []
+        for thread, m in last.items():
+            if any(o.get("from") == agent and o.get("text") == text and o.get("thread") == thread for o in recent):
+                continue                               # said already: a retry each run must not repeat it
+            post(self.store, agent, text, to="you", reply_to=m["id"], thread=thread)
 
     # ------------------------------------------------------------------ instructions
     def instruct(self, agent: str, r: ChatRoute, m: dict, reply: dict) -> None:

@@ -8,12 +8,15 @@ from gtm.llm import LLM
 from gtm.schemas import BusinessBrain, CampaignBrief, CampaignICP, GeneralICP
 
 
-def build_general_icp(llm: LLM, settings: Settings, brain: BusinessBrain, intake: dict) -> GeneralICP:
+def build_general_icp(llm: LLM, settings: Settings, brain: BusinessBrain, intake: dict,
+                      team_notes: str = "") -> GeneralICP:
     prompt = "\n\n".join([
         block("business_brain", brain),
         block("client_icp_answers", intake.get("ideal_customer", {}) or {}),
+        *([block("team_notes", team_notes)] if team_notes.strip() else []),
         "Write the general ICP for this client. Base segments on the proof points and "
-        "the client's own answers; list anything you had to assume in open_questions.",
+        "the client's own answers (and the team's notes, when given); list anything you had to assume in "
+        "open_questions.",
     ])
     return llm.structured(system=skill("icp_strategist"), prompt=prompt,
                           schema=GeneralICP, effort=settings.effort["general_icp"])

@@ -283,7 +283,9 @@ class OutOfBudget(Exception):
 AI_CREDIT = "the Anthropic account to have credit again"
 NO_AI_GOES_ON = "finding and checking leads, and outreach already written and approved, go on"
 # Steps that are AI from start to finish: skipped while there is no credit, with what waits.
-AI_ONLY_STEPS = {"chat": "acting on the team chat", "follow_ups": "writing follow-ups",
+AI_ONLY_STEPS = {"intake_chat": "rewriting the business profile from the team chat",
+                 "icp_chat": "writing the ideal customer from the team chat",
+                 "chat": "acting on the team chat", "follow_ups": "writing follow-ups",
                  "analyze": "judging the email tests", "challengers": "writing new email versions to test",
                  "plan": "planning new campaigns"}
 HELD_REPLIES = "replies_held.json"   # email replies read while out of credit: their leads get no more steps
@@ -535,6 +537,9 @@ class Autopilot:
         try:
             from gtm import agentspec
             agentspec.platforms(self)          # a paused agent's email campaign stops before anything sends
+            # Notes for the Intake Analyst come before the gate: the business profile is what waits for approval.
+            self._step(self.intake_chat)
+            self._step(self.icp_chat)
             if not (self.store.is_approved("brain") and self.store.is_approved("general_icp")):
                 self._wait_all("a person to approve the business profile and the ideal customer")
                 return self.report
@@ -543,22 +548,7 @@ class Autopilot:
             for step in (self.chat, self.agent_setup, self.send_approved, self.replies, self.linkedin, self.sequences, self.meeting_updates,
                          self.follow_ups, self.meetings, self.guard, self.mailbox_health, self.analyze,
                          self.challengers, self.weekly_report, self.signals, self.plan, self.advance_all, self.plan):
-                if self.no_ai and step.__name__ in AI_ONLY_STEPS:
-                    self._ai_wait("", AI_ONLY_STEPS[step.__name__])
-                    continue
-                try:
-                    step()
-                except OutOfBudget:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - one failing step must not stop the others
-                    from gtm.llm import is_out_of_credit
-                    if is_out_of_credit(exc):            # the AI steps wait; everything else goes on
-                        self._out_of_credit(step.__name__)
-                        if step.__name__ in AI_ONLY_STEPS:
-                            self._ai_wait("", AI_ONLY_STEPS[step.__name__])
-                        continue
-                    log.exception("Autopilot step %s failed", step.__name__)
-                    self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
+                self._step(step)
         except OutOfBudget as exc:
             self._wait_all(f"the next run ({exc})")
             if "limit" in str(exc) or "out of credit" in str(exc) or "credits are used up" in str(exc):
@@ -573,6 +563,26 @@ class Autopilot:
             from gtm.agentspec import write_waiting
             write_waiting(self)                            # what each agent waits for, in plain words
         return self.report
+
+    def _step(self, step) -> None:
+        """Run one step of the run. A failing step must not stop the others; an AI-only step waits while the
+        Anthropic account is out of credit; the run's budget (OutOfBudget) stops the run."""
+        if self.no_ai and step.__name__ in AI_ONLY_STEPS:
+            self._ai_wait("", AI_ONLY_STEPS[step.__name__])
+            return
+        try:
+            step()
+        except OutOfBudget:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one failing step must not stop the others
+            from gtm.llm import is_out_of_credit
+            if is_out_of_credit(exc):            # the AI steps wait; everything else goes on
+                self._out_of_credit(step.__name__)
+                if step.__name__ in AI_ONLY_STEPS:
+                    self._ai_wait("", AI_ONLY_STEPS[step.__name__])
+                return
+            log.exception("Autopilot step %s failed", step.__name__)
+            self.report.errors.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
 
     def campaigns(self) -> list[str]:
         root = self.store.dir / "campaigns"
@@ -595,6 +605,24 @@ class Autopilot:
         return self.pipe.providers.sender
 
     # ------------------------------------------------------------------ 0. team chat
+    def intake_chat(self) -> None:
+        """Messages to the Intake Analyst: handled on every run, whether or not the business profile and the
+        ideal customer are approved and whether the autopilot is on (see ChatDesk.doc_notes)."""
+        self._doc_chat("intake", "Reading notes for the business profile")
+
+    def icp_chat(self) -> None:
+        """Messages to the ICP Strategist while the ideal customer waits for approval: it writes a new version
+        (once the business profile is approved). After approval its messages are about campaign targets."""
+        self._doc_chat("icp", "Reading notes for the ideal customer")
+
+    def _doc_chat(self, agent: str, title: str) -> None:
+        from gtm.chat import ChatDesk, for_agent, pending
+        msgs = [m for m in pending(self.store, early=True) if for_agent(m, agent)]
+        if not msgs:
+            return
+        activity.step(agent, title)
+        ChatDesk(self).doc_notes(agent, msgs)
+
     def chat(self) -> None:
         """New messages from the team: route them, act on them, answer them (see gtm/chat.py)."""
         from gtm.chat import ChatDesk
