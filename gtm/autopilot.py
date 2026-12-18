@@ -61,7 +61,7 @@ from pydantic import BaseModel, Field, ValidationError
 from gtm import activity
 from gtm.agents.analyst import analyze, outcomes
 from gtm.agents.critic import judge
-from gtm.agents.replies import handle_replies, write_follow_up
+from gtm.agents.replies import handle_replies, plain_out_of_office, write_follow_up
 from gtm.agents.reviewer import review
 from gtm.agents.strategist import plan_campaigns, widen_search
 from gtm.capacity import Runway, checkpoint_due, daily_sends, new_people_per_day, runway, variant_stats
@@ -115,6 +115,15 @@ AGENT_MODES: dict[str, tuple[str, ...]] = {
 WORK_AGENTS = ("strategist", "icp", "list_builder", "qualifier", "copywriter", "researcher", "operator")
 
 
+def research_room(rw, upload_ready: int, cfg: "AutopilotSettings") -> int:
+    """People to research now: enough for the next research_runway_days of sending (never more than the lead
+    runway), minus those already researched or waiting to be sent. Without a runway (no sending capacity known
+    yet) one run's worth."""
+    if rw is None:
+        return cfg.research_accounts_per_run
+    ahead = round(rw.per_day * min(cfg.research_runway_days, cfg.runway_days))
+    return max(0, ahead - upload_ready)
+
 class AutopilotSettings(BaseModel):
     """`autopilot.json`. Missing fields take these defaults."""
     enabled: bool = False
@@ -134,6 +143,10 @@ class AutopilotSettings(BaseModel):
     runway_days: int = Field(7, description="Days of sending to keep ready in each campaign (people who fit, "
                                             "researched, or in Instantly not yet contacted).")
     max_runway_days: int = Field(14, description="Never build or research more than this many days ahead.")
+    research_runway_days: int = Field(2, description="Days of sending to keep researched and personalized ahead. "
+                                                     "Lists are built runway_days ahead (no AI); the per-company "
+                                                     "research only for what the next days send, so a campaign that "
+                                                     "stops early has not paid for research nobody reads.")
     test_sample_per_variant: int = Field(250, description="People each email version must reach before a test "
                                                           "is judged.")
     test_reply_wait_days: int = Field(3, description="Business days to wait after the sample's last email for "
@@ -681,6 +694,14 @@ class Autopilot:
             new = [r for r in sender.list_replies(rec["campaign_id"])
                    if r["id"] and r["id"] not in seen and r["from"] not in own]
             self._prune_held(name, seen)
+            # Plain out-of-office auto-replies: handled by rules, without the AI.
+            rule_made = {r["id"]: d for r in new if (d := plain_out_of_office(r, self.wallclock().date()))}
+            if rule_made:
+                with path.open("a") as f:
+                    for r in new:
+                        if r["id"] in rule_made:
+                            f.write(json.dumps(self._act_on_reply(name, rec, r, rule_made[r["id"]], leads_by_email)) + "\n")
+                new = [r for r in new if r["id"] not in rule_made]
             if self.no_ai:                             # read, kept for the Reply Handler, and their leads stopped
                 self._hold_replies(name, new)
                 continue
@@ -1780,10 +1801,10 @@ class Autopilot:
         elif email_copy and not s.is_approved("sequence", name):
             return self._gate(name, cs, "sequence")
         elif email_copy or li_copy == sequence.READY:
-            # Research only what the next runway_days of sending needs: research ages, and costs.
+            # Research only what the next research_runway_days of sending needs: research ages, and costs.
             upload_ready = counts.get("researched", 0) + (
                 self._waiting_in_instantly(name, LaunchRecord(s.dir / "campaigns" / name).load()) if rw else 0)
-            room = cfg.research_accounts_per_run if rw is None else max(0, rw.target - upload_ready)
+            room = research_room(rw, upload_ready, cfg)
             if email_copy and counts.get("qualified") and not cs.stop_reason and room > 0:
                 if not self._may("researcher", cs):
                     return self._hold("researcher", cs)

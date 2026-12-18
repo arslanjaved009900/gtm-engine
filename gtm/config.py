@@ -84,13 +84,18 @@ class Settings:
            "ReplyDecisions": "claude-sonnet-5-5",      # reply sorting and drafts
            "FollowUpDraft": "claude-sonnet-5-5",       # a check-in the lead asked for
            "ChatRoute": "claude-haiku-5-5",            # which agent a team chat message is for
-           "ChatAnswer": "claude-sonnet-5-5"},         # an agent answering the team's question
+           "ChatAnswer": "claude-sonnet-5-5",          # an agent answering the team's question
+           "PersonalEmail": "claude-sonnet-5-5",       # one email per lead: the volume work of copywriting
+           "PersonalMessage": "claude-sonnet-5-5"},    # one LinkedIn message per lead
         **json.loads(_env("GTM_MODEL_ROUTES", "{}"))})
     # Effort for routed tasks (overrides the agent's effort when the task is routed).
     model_efforts: dict[str, str] = field(default_factory=lambda: {
         "Assessments": "low", "Personalization": "medium", "account_research": "low",
         "Critique": "medium", "Review": "medium", "ReplyDecisions": "medium", "FollowUpDraft": "medium",
-        "ChatRoute": "low", "ChatAnswer": "low"})
+        "ChatRoute": "low", "ChatAnswer": "low", "PersonalEmail": "medium", "PersonalMessage": "medium"})
+    # Sorting tasks: a label per item, no reasoning worth paying for. They run without extended thinking and
+    # with a small output limit; one that runs out is retried once on `model` with the full settings.
+    lean_tasks: dict[str, int] = field(default_factory=lambda: {"Assessments": 8000, "ChatRoute": 1500})
     max_revision_rounds: int = 2
     min_average_score: float = 4.0
     caps: Caps = field(default_factory=_caps)
