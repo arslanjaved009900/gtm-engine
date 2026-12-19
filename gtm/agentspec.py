@@ -897,7 +897,14 @@ def take_requests(ap, name: str, cs) -> int:
         elif kind == "source_more":
             leads = LeadStore(cdir)
             leads.save_state({**leads.state(), "exhausted": False})
-            save_state(cdir, {**state(cdir), "source_more": now()})
+            try:
+                n = max(0, int(item.get("n") or 0))
+            except (TypeError, ValueError):
+                n = 0
+            # Asked for n more: keep building until the list holds n more people than now (one batch
+            # without a number, as before).
+            target = lead_total(cdir) + n if n else None
+            save_state(cdir, {**state(cdir), "source_more": now(), "source_more_target": target})
             cs.list_done, cs.stop_reason, cs.retired = False, "", False
             title = "Looking for more leads as you asked"
         else:
@@ -916,11 +923,33 @@ def source_more(campaign_dir: Path) -> bool:
     return bool(state(campaign_dir).get("source_more"))
 
 
-def sourced(campaign_dir: Path) -> None:
-    """A list step ran after a source_more request: the request is served."""
+def lead_total(campaign_dir: Path) -> int:
+    """People on the agent's list (everyone found, less the ones turned away)."""
+    counts = LeadStore(campaign_dir).counts()
+    return sum(v for k, v in counts.items() if k != "rejected")
+
+
+def sourced(campaign_dir: Path, added: int = 0) -> None:
+    """A list step ran after a source_more request. The request is served once the list reached the number
+    asked for, or a step found nobody new (the search ran dry); until then the list keeps growing."""
     st = state(campaign_dir)
-    if st.pop("source_more", None):
-        save_state(campaign_dir, st)
+    if not st.get("source_more"):
+        return
+    target = st.get("source_more_target")
+    if isinstance(target, int) and added > 0 and lead_total(campaign_dir) < target:
+        return
+    st.pop("source_more", None)
+    st.pop("source_more_target", None)
+    save_state(campaign_dir, st)
+
+
+def source_more_left(campaign_dir: Path) -> int:
+    """How many more people the open request still wants (0 without a number)."""
+    st = state(campaign_dir)
+    target = st.get("source_more_target")
+    if not st.get("source_more") or not isinstance(target, int):
+        return 0
+    return max(0, target - lead_total(campaign_dir))
 
 
 # --------------------------------------------------------------------------- suggestions.json

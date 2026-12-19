@@ -1092,7 +1092,7 @@ def room(ap, name: str, emails: bool) -> int:
                     max_runway_days=cfg.max_runway_days)
         need = rw.need
     if want:
-        need = max(need, cfg.list_batch)
+        need = max(need, cfg.list_batch, agentspec.source_more_left(cdir))
     return max(0, min(need, cfg.leads_per_campaign - pool, MAX_ADDED_PER_RUN))
 
 
