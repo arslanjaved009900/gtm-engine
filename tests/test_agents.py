@@ -16,7 +16,7 @@ from gtm import agentspec
 from gtm import sequence as sq
 from gtm.approvals import lead_approvals, save_autonomy, load_autonomy
 from gtm.autopilot import Autopilot, CampaignState
-from gtm.leads import LeadStore
+from gtm.leads import Lead, LeadStore
 from gtm.operator import LaunchRecord
 from gtm.schemas import CampaignICP, Personalization, ReplyDecision, ReplyDecisions
 from gtm.store import ClientStore
@@ -434,6 +434,25 @@ def test_source_more_request_grows_the_list_once_and_is_marked_done(client, sett
     assert len((folder / "activity.jsonl").read_text().splitlines()) == 2
     agentspec.sourced(folder)
     assert not agentspec.source_more(folder)
+
+
+def test_source_more_with_a_number_keeps_growing_until_the_list_holds_that_many_more(client, settings, campaign_icp):
+    folder = agent_campaign(client, outreach="off")
+    store = LeadStore(folder)
+    people = lambda r: [Lead(key=f"apollo:{i}", source="apollo", source_id=str(i)) for i in r]  # noqa: E731
+    store.save(people(range(3)))
+    (folder / "requests.json").write_text(json.dumps({"items": [
+        {"id": "q1", "kind": "source_more", "feedback": "Find 5 more leads", "n": 5,
+         "at": "2026-12-17T09:00:00Z", "status": "open"}]}))
+    ap = ap_for(client, settings, FakeLLM({}))
+    ap._put(SLUG, CampaignState(list_done=True))
+    ap.agent_setup()
+    assert agentspec.source_more_left(folder) == 5
+    store.save(people(range(6)))
+    agentspec.sourced(folder, 3)                                     # 3 of 5 added: keeps going
+    assert agentspec.source_more(folder) and agentspec.source_more_left(folder) == 2
+    agentspec.sourced(folder, 0)                                     # the search ran dry: served
+    assert not agentspec.source_more(folder) and agentspec.source_more_left(folder) == 0
 
 
 def test_rebuild_icp_request_writes_a_new_target_with_the_feedback(client, settings, campaign_icp):

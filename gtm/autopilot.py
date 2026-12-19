@@ -1840,7 +1840,7 @@ class Autopilot:
             self._sync_brief_limits(name)
             r = self.pipe.build_list(name, max(1, min(cfg.list_batch, cfg.leads_per_campaign - pool))
                                      if not src_more else cfg.list_batch, **({} if sourcing else {"search": False}))
-            agentspec.sourced(cdir)
+            agentspec.sourced(cdir, r.added)
             if r.added:
                 agentspec.activity(cdir, "leads_found", f"{r.added} new lead{'s' if r.added != 1 else ''} found",
                                    f"{r.verified} with a checked email", count=r.added)
